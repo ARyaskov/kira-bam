@@ -374,3 +374,84 @@ fn calmd_checks_the_full_bam_alphabet_against_every_reference_code() {
         assert_eq!(actual, oracle);
     }
 }
+
+#[test]
+fn calmd_equals_changes_only_aligned_matches_in_sam_and_bam() {
+    let dir = tempfile::tempdir().unwrap();
+    let fasta = dir.path().join("ref.fa");
+    let sam = dir.path().join("input.sam");
+    let bam = dir.path().join("input.bam");
+    let encoded = dir.path().join("equals.bam");
+    std::fs::write(&fasta, ">r\nACGTNRYACGT\n").unwrap();
+    std::fs::write(
+        &sam,
+        concat!(
+            "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:r\tLN:11\n",
+            "a\t0\tr\t1\t60\t1S2M1I1M1D3M1N1M1S\t*\t0\t0\tGACAGNRCCC\tIIIIIIIIII\n",
+            "b\t16\tr\t1\t30\t1=1X1M\t*\t0\t0\tATG\t!5I\n",
+            "c\t0\tr\t5\t30\t2M\t*\t0\t0\t=R\t*\n",
+            "d\t4\t*\t0\t0\t*\t*\t0\t0\tAC\tHI\n"
+        ),
+    )
+    .unwrap();
+    checked(cli().arg("faidx").arg(&fasta));
+    checked(cli().args(["view", "-b", "-o"]).arg(&bam).arg(&sam));
+    let records = |out: Output| {
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.starts_with('@'))
+            .map(|line| {
+                let mut fields: Vec<_> = line.split('\t').collect();
+                fields[11..].sort_unstable();
+                fields.join("\t")
+            })
+            .collect::<Vec<_>>()
+    };
+    let strict = records(checked(cli().args(["calmd", "-e"]).args([&bam, &fasta])));
+    assert_eq!(strict.len(), 4);
+    assert!(strict[0].ends_with("\tG==A=NRC=C\tIIIIIIIIII\tMD:Z:3^T0N0R0Y1\tNM:i:5"));
+    assert!(strict[2].ends_with("\t=R\t*\tMD:Z:1R0\tNM:i:1"));
+    for input in [&sam, &bam] {
+        let actual = records(checked(
+            cli()
+                .args(["calmd", "--samtools-compat", "-e", "-@", "3"])
+                .args([input, &fasta]),
+        ));
+        assert_eq!(actual.len(), 4);
+        assert!(actual[0].ends_with("\tG==A=N=C=C\tIIIIIIIIII\tMD:Z:3^T0N1Y1\tNM:i:4"));
+        assert!(actual[1].ends_with("\t=T=\t!5I\tMD:Z:1C1\tNM:i:1"));
+        assert!(actual[2].ends_with("\t==\t*\tMD:Z:2\tNM:i:0"));
+        assert!(actual[3].ends_with("\tAC\tHI"));
+        checked(
+            cli()
+                .args([
+                    "calmd",
+                    "--samtools-compat",
+                    "--use-equals",
+                    "-b",
+                    "-@",
+                    "3",
+                    "-o",
+                ])
+                .args([&encoded, input, &fasta]),
+        );
+        assert_eq!(records(checked(cli().arg("view").arg(&encoded))), actual);
+        if let Some(st) = std::env::var_os("KIRA_BAM_SAMTOOLS") {
+            let oracle = records(checked(
+                Command::new(&st)
+                    .args(["calmd", "-e"])
+                    .args([input, &fasta]),
+            ));
+            assert_eq!(actual, oracle);
+            assert_eq!(
+                records(checked(Command::new(&st).arg("view").arg(&encoded))),
+                oracle
+            );
+        }
+    }
+    rejected(
+        cli().args(["calmd", "--extended-baq"]).args([&sam, &fasta]),
+        "--extended-baq",
+    );
+}

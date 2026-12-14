@@ -25,12 +25,12 @@ pub struct CalmdArgs {
     #[arg(short = 'u', long = "uncompressed")]
     pub uncompressed: bool,
 
-    /// Adjust BQ (BAQ-style) — currently a no-op stub.
-    #[arg(short = 'e', long = "extended-baq")]
+    /// Replace matching aligned bases with '=' in SEQ. Qualities are unchanged.
+    #[arg(short = 'e', long = "use-equals")]
     pub extended_baq: bool,
 
-    /// Accepted for CLI compatibility. This command runs single-threaded.
-    #[arg(short = '@', long = "threads", default_value_t = 4)]
+    /// BGZF workers for compressed BAM output or sequential input files (0 or 1 is synchronous, maximum 8).
+    #[arg(short = '@', long = "threads", default_value_t = 0)]
     pub threads: usize,
 
     /// Do not append a @PG record.

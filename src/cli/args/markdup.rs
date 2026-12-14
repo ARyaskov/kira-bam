@@ -15,16 +15,26 @@ pub struct MarkdupCliArgs {
     /// Include QC-failed records in duplicate detection.
     #[arg(long)]
     pub include_fails: bool,
+
+    /// Memory budget for duplicate decisions (minimum 4K).
+    #[arg(long, default_value = crate::markdup::DEFAULT_MEMORY)]
+    pub memory: String,
+
+    /// Store temporary decision files under this directory.
+    #[arg(long)]
+    pub tmpdir: Option<PathBuf>,
 }
 
 impl MarkdupCliArgs {
     pub fn run(self) -> anyhow::Result<()> {
-        crate::markdup::run_with_policy(
+        crate::markdup::run_with_memory(
             self.args,
             crate::markdup::MarkdupPolicy {
                 allow_approximate: self.allow_approximate,
                 include_fails: self.include_fails,
             },
+            &self.memory,
+            self.tmpdir.as_deref(),
         )
     }
 }

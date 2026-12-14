@@ -1,5 +1,12 @@
+mod engine;
+mod spill;
+
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 use noodles_sam::alignment::RecordBuf;
@@ -9,6 +16,8 @@ use rustc_hash::FxHasher;
 use crate::cli::MarkdupArgs;
 use crate::io::{BamReader, BamWriter, PgInfo, append_pg};
 use crate::types::OutputFormat;
+
+pub(crate) const DEFAULT_MEMORY: &str = "64M";
 
 const FLAG_PAIRED: u16 = 0x1;
 const FLAG_UNMAP: u16 = 0x4;
@@ -25,7 +34,7 @@ const EXCLUDE_ALWAYS: u16 = FLAG_SECONDARY | FLAG_SUPPLEMENTARY | FLAG_UNMAP;
 
 /// One end of a duplicate key. The barcode is hashed rather than stored: it only
 /// takes part in equality, and the winner map holds one entry per distinct key.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 struct ReadKey {
     tid: i32,
     pos5: i64,
@@ -33,7 +42,7 @@ struct ReadKey {
     barcode: u64,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 struct PairKey {
     a: ReadKey,
     b: ReadKey,
@@ -49,7 +58,7 @@ impl PairKey {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 enum DupKey {
     Single(ReadKey),
     Pair(PairKey),
@@ -137,143 +146,88 @@ impl MarkdupPolicy {
     }
 }
 
-/// How many distinct duplicate keys to size the winner map for.
-///
-/// Each doubling of the map has both tables live at once, and that transient sets
-/// peak memory. Both mates normally share one duplicate key.
-/// Extrapolated from a sample at the head of the file rather than counted by a
-/// full pass.
-///
-/// The exact count cost a complete extra decompression of the input purely to
-/// size a hash map. A sample plus the compressed file size lands within a
-/// factor of two on real data, which is all presizing needs: it exists to avoid
-/// repeated doubling from empty, not to be exact. The estimate is clamped so a
-/// pathological sample cannot ask for an absurd allocation.
-fn estimate_key_count(args: &MarkdupArgs, policy: MarkdupPolicy) -> Result<usize> {
-    const SAMPLE: usize = 1000;
-    const MIN_CAPACITY: usize = 1 << 12;
-    const MAX_CAPACITY: usize = 1 << 28;
-    const FALLBACK_CAPACITY: usize = 1 << 20;
-
-    let file_size = std::fs::metadata(&args.input).map(|m| m.len()).unwrap_or(0);
-    let mut reader = BamReader::open_with_reference(&args.input, args.reference.as_deref())
-        .context("open input (probe)")?;
-    let header_end = reader.compressed_position();
-
-    let mut rec = RecordBuf::default();
-    let mut seen: u64 = 0;
-    let mut examinable: u64 = 0;
-    let mut paired: u64 = 0;
-
-    while seen < SAMPLE as u64 {
-        if !reader.read_record_buf(&mut rec)? {
-            return Ok(examinable as usize);
-        }
-        seen += 1;
-        let flags = u16::from(rec.flags());
-        if policy.excludes(flags) {
-            continue;
-        }
-        examinable += 1;
-        if has_mapped_mate(flags) {
-            paired += 1;
-        }
-    }
-
-    // Scale the sample up by how much of the compressed file it covered.
-    let sampled_bytes = match (header_end, reader.compressed_position()) {
-        (Some(start), Some(end)) => end.saturating_sub(start),
-        // SAM and CRAM have no compressed offset to measure against.
-        _ => 0,
-    };
-    let total_records = if sampled_bytes > 0 && file_size > 0 {
-        let body = file_size.saturating_sub(header_end.unwrap_or(0));
-        seen.saturating_mul(body) / sampled_bytes
-    } else {
-        return Ok(FALLBACK_CAPACITY);
-    };
-
-    let examinable_total = total_records.saturating_mul(examinable) / seen;
-    let keys = examinable_total - total_records.saturating_mul(paired) / seen / 2;
-    Ok((keys as usize).clamp(MIN_CAPACITY, MAX_CAPACITY))
-}
-
 pub fn run(args: MarkdupArgs) -> Result<()> {
     run_with_policy(args, MarkdupPolicy::default())
 }
 
 /// Mark duplicates in a file using the specified input and filtering policy.
 pub fn run_with_policy(args: MarkdupArgs, policy: MarkdupPolicy) -> Result<()> {
+    run_with_memory(args, policy, DEFAULT_MEMORY, None)
+}
+
+struct InputSnapshot {
+    identity: same_file::Handle,
+    length: u64,
+    modified: SystemTime,
+}
+
+impl InputSnapshot {
+    fn capture(path: &Path) -> Result<Self> {
+        let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+        let metadata = file.metadata()?;
+        Ok(Self {
+            identity: same_file::Handle::from_file(file)?,
+            length: metadata.len(),
+            modified: metadata.modified()?,
+        })
+    }
+
+    fn ensure_unchanged(&self, path: &Path) -> Result<()> {
+        let current = Self::capture(path)?;
+        anyhow::ensure!(
+            self.identity == current.identity
+                && self.length == current.length
+                && self.modified == current.modified,
+            "markdup input {} changed between scans",
+            path.display()
+        );
+        Ok(())
+    }
+
+    fn open_reader(&self, args: &MarkdupArgs) -> Result<BamReader> {
+        self.ensure_unchanged(&args.input)?;
+        let reader = BamReader::open_with_reference(&args.input, args.reference.as_deref())?;
+        self.ensure_unchanged(&args.input)?;
+        Ok(reader)
+    }
+}
+
+/// Mark duplicates with a configurable memory budget for decisions and an
+/// optional parent directory for temporary files. Record and codec buffers are
+/// separate from the decision budget.
+pub fn run_with_memory(
+    args: MarkdupArgs,
+    policy: MarkdupPolicy,
+    memory: &str,
+    tmpdir: Option<&Path>,
+) -> Result<()> {
     anyhow::ensure!(
-        args.input != std::path::Path::new("-"),
+        args.input != Path::new("-"),
         "markdup requires a file it can read more than once"
     );
-    let optical_distance = args.optical_distance;
-
-    // Pass 1: scan, build dedup decisions without holding records in RAM.
-    let mut reader = BamReader::open_with_reference(&args.input, args.reference.as_deref())
-        .context("open input (pass 1)")?;
-    let mut header = reader.header().clone();
+    let budget = memory_bytes(memory)?;
+    let snapshot = InputSnapshot::capture(&args.input)?;
+    let input = snapshot.open_reader(&args).context("open markdup input")?;
+    let mut header = input.header().clone();
     append_pg(&mut header, &PgInfo::new("markdup", !args.no_pg))?;
-
     let examiner = Examiner {
         barcode_tag: parse_barcode_tag(args.barcode_tag.as_deref())?,
         ancient: args.mode_ancient,
         policy,
     };
-    let mut winners: WinnerMap =
-        HashMap::with_capacity_and_hasher(estimate_key_count(&args, policy)?, Default::default());
-    // Optical-duplicate accounting is opt-in (`-d > 0`): only then do we retain
-    // per-group flow-cell coordinates, so the default path stays lean on memory.
-    let mut optical: Option<
-        HashMap<DupKey, OpticalGroup, std::hash::BuildHasherDefault<FxHasher>>,
-    > = (optical_distance > 0).then(HashMap::default);
-    let mut stats = DupStats::default();
-
-    let mut rec = RecordBuf::default();
-    while reader.read_record_buf(&mut rec)? {
-        if let Some(ex) = examiner.examine(&rec, None)? {
-            count_examined(&mut stats, &ex);
-            if let Some(groups) = optical.as_mut()
-                && let Some(loc) = parse_optical_loc(rec.name().map(AsRef::as_ref).unwrap_or(&[]))
-            {
-                optical_collect(groups, &ex, loc);
-            }
-            update_winner(&mut winners, ex);
-        }
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("kira-bam-markdup-");
+    let scratch = match tmpdir {
+        Some(path) => builder.tempdir_in(path),
+        None => builder.tempdir(),
     }
+    .context("create markdup scratch directory")?;
+    let mut decisions = engine::compute(&args, &examiner, &snapshot, input, scratch.path(), budget)
+        .context("compute markdup decisions")?;
 
-    // Tally optical duplicates: the subset of PCR duplicates explained by
-    // flow-cell proximity (Picard-style — per group, size minus #clusters).
-    if let Some(groups) = &optical {
-        stats.optical_duplicates = groups
-            .values()
-            .map(|g| count_optical(&g.locs, optical_distance) * if g.is_pair { 2 } else { 1 })
-            .sum();
-    }
-
-    // Supplementary and secondary records can precede their primary, so with -S
-    // the losing names must all be known before anything is written.
-    let dup_names: Option<DupNames> = if args.supplementary {
-        let mut reader = BamReader::open_with_reference(&args.input, args.reference.as_deref())
-            .context("open input (duplicate-name scan)")?;
-        let mut names = DupNames::default();
-        let mut rec = RecordBuf::default();
-        while reader.read_record_buf(&mut rec)? {
-            if let Some(ex) = examiner.examine(&rec, None)?
-                && template_lost(&winners, &ex)
-            {
-                names.insert(ex.qname.to_vec());
-            }
-        }
-        Some(names)
-    } else {
-        None
-    };
-
-    // Pass 2: stream, mark every read of a losing template, write.
-    let mut reader = BamReader::open_with_reference(&args.input, args.reference.as_deref())
-        .context("open input (pass 2)")?;
+    let mut reader = snapshot
+        .open_reader(&args)
+        .context("reopen markdup input for output")?;
     let fmt = if args
         .output
         .extension()
@@ -300,15 +254,12 @@ pub fn run_with_policy(args: MarkdupArgs, policy: MarkdupPolicy) -> Result<()> {
     let mut emitted: u64 = 0;
     while reader.read_record_buf(&mut rec)? {
         read_total += 1;
-        let dup = match examiner.examine(&rec, None)? {
-            Some(ex) => is_template_dup(&winners, &ex, &mut stats),
-            None => match &dup_names {
-                Some(names) if is_supplementary_or_secondary(&rec) => {
-                    names.contains(record_name(&rec))
-                }
-                _ => false,
-            },
-        };
+        let mut decision = [0];
+        decisions
+            .flags
+            .read_exact(&mut decision)
+            .context("read markdup decision")?;
+        let dup = decision[0] != 0;
         if dup {
             let flags = u16::from(rec.flags()) | FLAG_DUP;
             *rec.flags_mut() = noodles_sam::alignment::record::Flags::from(flags);
@@ -318,19 +269,45 @@ pub fn run_with_policy(args: MarkdupArgs, policy: MarkdupPolicy) -> Result<()> {
             emitted += 1;
         }
     }
+    anyhow::ensure!(
+        read_total == decisions.input_count,
+        "markdup input record count changed between scans"
+    );
+    snapshot.ensure_unchanged(&args.input)?;
     writer.finish()?;
 
     if let Some(stats_path) = args.stats {
         write_stats(
             &stats_path,
-            &stats,
+            &decisions.stats,
             read_total,
             emitted,
-            optical_distance > 0,
+            args.optical_distance > 0,
         )
         .context("write stats")?;
     }
     Ok(())
+}
+
+fn memory_bytes(spec: &str) -> Result<usize> {
+    let spec = spec.trim();
+    let (number, scale) = match spec.as_bytes().last() {
+        Some(b'K' | b'k') => (&spec[..spec.len() - 1], 1 << 10),
+        Some(b'M' | b'm') => (&spec[..spec.len() - 1], 1 << 20),
+        Some(b'G' | b'g') => (&spec[..spec.len() - 1], 1 << 30),
+        _ => (spec, 1),
+    };
+    let bytes = number
+        .trim()
+        .parse::<usize>()
+        .with_context(|| format!("parse markdup memory size {spec:?}"))?
+        .checked_mul(scale)
+        .context("markdup memory size is too large")?;
+    anyhow::ensure!(
+        bytes >= 4096,
+        "markdup requires a decision budget of at least 4K"
+    );
+    Ok(bytes)
 }
 
 /// Options for the in-memory markdup pass (`mark_duplicates_in_memory`).
@@ -722,20 +699,12 @@ fn mate_score(rec: &RecordBuf) -> Option<u32> {
 // `group_size - cluster_count` (Picard semantics).
 
 /// Cluster coordinate parsed from an Illumina read name.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct OpticalLoc {
     /// Hash of the tile identity (everything up to `x`: instrument…lane:tile).
     tile: u64,
     x: i32,
     y: i32,
-}
-
-/// Per-`DupKey` optical bookkeeping (only populated when `-d > 0`).
-struct OpticalGroup {
-    is_pair: bool,
-    /// qname hashes already recorded, so the two mates of a template count once.
-    seen: std::collections::HashSet<u64, std::hash::BuildHasherDefault<FxHasher>>,
-    locs: Vec<OpticalLoc>,
 }
 
 fn fxhash_bytes(b: &[u8]) -> u64 {
@@ -783,24 +752,6 @@ fn parse_u32_ascii(b: &[u8]) -> Option<u32> {
         v = v.checked_mul(10)?.checked_add((c - b'0') as u32)?;
     }
     Some(v)
-}
-
-/// Record one template's cluster location under its dup key (deduping the two
-/// mates of a pair by qname hash).
-fn optical_collect(
-    groups: &mut HashMap<DupKey, OpticalGroup, std::hash::BuildHasherDefault<FxHasher>>,
-    ex: &Examined<'_>,
-    loc: OpticalLoc,
-) {
-    let h = fxhash_bytes(ex.qname);
-    let g = groups.entry(ex.key).or_insert_with(|| OpticalGroup {
-        is_pair: ex.is_pair,
-        seen: Default::default(),
-        locs: Vec::new(),
-    });
-    if g.seen.insert(h) {
-        g.locs.push(loc);
-    }
 }
 
 /// Optical duplicates in a group: `size - cluster_count`, where two members
@@ -1281,5 +1232,24 @@ mod optical_tests {
         let just_over = parse_optical_loc(b"I:1:FC:1:1101:106:100").unwrap(); // dx=6
         assert_eq!(count_optical(&[a, on_edge], 5), 1);
         assert_eq!(count_optical(&[a, just_over], 5), 0);
+    }
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::InputSnapshot;
+
+    #[test]
+    fn input_snapshot_detects_equal_size_replacements() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("input.bam");
+        std::fs::write(&path, b"first").unwrap();
+        let snapshot = InputSnapshot::capture(&path).unwrap();
+        snapshot.ensure_unchanged(&path).unwrap();
+        let replacement = dir.path().join("replacement.bam");
+        std::fs::write(&replacement, b"other").unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        let err = snapshot.ensure_unchanged(&path).unwrap_err();
+        assert!(err.to_string().contains("changed between scans"));
     }
 }

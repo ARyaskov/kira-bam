@@ -4,36 +4,74 @@ on:
   push:
     branches: [main, master, dev]
   pull_request:
-    branches: [main, master, dev]
+  merge_group:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
   RUST_BACKTRACE: 1
+  CARGO_NET_RETRY: 3
+  CARGO_INCREMENTAL: 0
 
 jobs:
+  audit:
+    uses: ./.github/workflows/audit.yml
+
   fmt:
     name: rustfmt
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      - name: Install Rust stable
+        with:
+          persist-credentials: false
+      - name: Check GitHub Actions workflows
+        working-directory: ${{ runner.temp }}
+        env:
+          VERSION: "1.7.12"
+          SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          set -euo pipefail
+          archive="actionlint_${VERSION}_linux_amd64.tar.gz"
+          curl --fail --location --retry 3 --output "$archive" \
+            "https://github.com/rhysd/actionlint/releases/download/v$VERSION/$archive"
+          echo "$SHA256  $archive" | sha256sum --check
+          tar -xzf "$archive" actionlint
+          cd "$GITHUB_WORKSPACE"
+          "$RUNNER_TEMP/actionlint"
+      - name: Test release checks
+        run: python3 -B -m unittest discover -s .github/scripts -v
+      - name: Install rustfmt
         run: rustup toolchain install stable --component rustfmt --profile minimal --no-self-update
-      - run: cargo fmt --all -- --check
+      - run: cargo +stable fmt --all -- --check
 
   clippy:
     name: clippy
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      - name: Install Rust stable
+        with:
+          persist-credentials: false
+      - name: Install Clippy
         run: rustup toolchain install stable --component clippy --profile minimal --no-self-update
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo +stable clippy --workspace --all-targets --all-features --locked -- -D warnings
 
   build-and-test:
     name: build+test (${{ matrix.os }}, ${{ matrix.toolchain }})
     runs-on: ${{ matrix.os }}
+    needs: [fmt, clippy]
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -46,39 +84,51 @@ jobs:
             toolchain: "1.95"
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Install Rust ${{ matrix.toolchain }}
         run: rustup toolchain install ${{ matrix.toolchain }} --profile minimal --no-self-update
       - name: Pin toolchain
         run: rustup default ${{ matrix.toolchain }}
       - uses: Swatinem/rust-cache@v2
       - name: Build
-        run: cargo build --workspace --all-targets
+        run: cargo build --workspace --all-targets --locked
       - name: Test (lib + integration)
-        run: cargo test --workspace --lib --tests
+        run: cargo test --workspace --lib --tests --locked
       - name: Test (docs)
-        run: cargo test --workspace --doc
+        run: cargo test --workspace --doc --locked
 
   docs:
     name: docs
+    needs: [fmt, clippy]
+    timeout-minutes: 20
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Install Rust stable
         run: rustup toolchain install stable --profile minimal --no-self-update
       - uses: Swatinem/rust-cache@v2
       - name: Build docs (deny warnings)
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc --no-deps --workspace
+        run: cargo +stable doc --locked --no-deps --workspace
+      - name: Verify the crates.io package without uploading
+        run: cargo +stable publish --dry-run --locked --registry crates-io --package kira-bam
 
   golden-samtools:
     name: Compatibility with samtools 1.25
+    needs: [fmt, clippy]
+    timeout-minutes: 30
     env:
       SAMTOOLS_VERSION: "1.25"
       SAMTOOLS_SHA256: 8bbd2b3cb447953149a74ab0b00e3ec4e88a789a27b8373a31fa6b5b2dee02b1
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Install Rust stable
         run: rustup toolchain install stable --profile minimal --no-self-update
       - uses: Swatinem/rust-cache@v2
@@ -103,7 +153,7 @@ jobs:
           set -euo pipefail
           test -x "$KIRA_BAM_SAMTOOLS"
           log="$RUNNER_TEMP/compatibility.log"
-          cargo test --locked --workspace --tests -- --nocapture 2>&1 | tee "$log"
+          cargo +stable test --locked --workspace --tests -- --nocapture 2>&1 | tee "$log"
           if grep -Ei 'SKIPPED.*samtools|samtools.*skipped|skip: set KIRA_BAM_SAMTOOLS' "$log"; then
             exit 1
           fi

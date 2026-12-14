@@ -427,6 +427,51 @@ The native reader returns stored tags and does not synthesize omitted MD/NM.
 An optional `KIRA_BAM_FIXTURES=/path/to/bams` folds a directory of real-world
 BAMs into the `view`/`flagstat` comparisons.
 
+## Continuous integration and releases
+
+[CI](.github/workflows/ci.yml) checks pull requests, merge queues and pushes
+to `main`, `master` and `dev`. Run it manually from GitHub Actions to check
+another branch. It validates the workflows and release checks, runs rustfmt
+and Clippy, and tests stable Rust on Linux, macOS and Windows. Linux also
+tests Rust 1.95, builds documentation, runs the samtools matrix and verifies
+the crate with `cargo publish --dry-run`.
+
+[The RustSec audit](.github/workflows/audit.yml) runs during CI and daily
+at 04:17 UTC. It checks the committed `Cargo.lock` against the current
+RustSec advisory database, including advisories with CVE identifiers.
+Vulnerabilities, unsound dependencies and yanked versions fail the job.
+To repeat the check locally with cargo-audit installed, run
+
+```bash
+cargo audit --file Cargo.lock --deny unsound --deny yanked
+```
+
+### One-time Trusted Publishing setup
+
+1. Create the GitHub Actions environment `crates-io` in
+   [repository settings](https://github.com/ARyaskov/kira-bam/settings/environments).
+   Restrict deployments to release tags and protect tag creation with a
+   repository ruleset. Add required reviewers if releases need approval.
+2. In the [kira-bam settings on crates.io](https://crates.io/crates/kira-bam/settings),
+   add a GitHub [Trusted Publisher](https://crates.io/docs/trusted-publishing)
+   with owner `ARyaskov`, repository `kira-bam`, workflow filename
+   `publish.yml` and environment `crates-io`. Use the filename alone.
+   No long-lived crates.io secret is needed.
+
+### Publishing a version
+
+Update the package version in `Cargo.toml` and commit the matching
+`Cargo.lock`. Push a version tag such as `v0.6.1` or `0.6.1`, or publish a
+GitHub Release with that tag. Either event starts [publication](.github/workflows/publish.yml).
+Prerelease tags must match the full crate version, including the suffix.
+Pushing a matching tag can publish the crate before a GitHub Release exists.
+
+The workflow checks the tag, skips versions already in the registry
+(including yanked versions) and runs the full CI workflow on the tagged
+revision. Only the final job can request an OIDC token. It checks the
+registry again after any approval and passes a short-lived token only to
+Cargo. To retry a failed publication, rerun the workflow for the same tag.
+
 ## License
 
 MIT.

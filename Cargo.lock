@@ -407,6 +407,7 @@ dependencies = [
  "anyhow",
  "bstr",
  "clap",
+ "flate2",
  "memmap2",
  "noodles-bam",
  "noodles-bgzf",

@@ -2,8 +2,31 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
-/// Fix mate-related fields after name-sort: mate position, mate ref, MC/MS/MQ tags,
-/// and 0x2 (proper pair) bit. Input must be queryname-sorted.
+#[derive(Parser, Debug)]
+pub struct FixmateCliArgs {
+    #[command(flatten)]
+    pub args: FixmateArgs,
+
+    /// Match samtools' handling of stale mate flags and unavailable base qualities.
+    #[arg(long)]
+    pub samtools_compat: bool,
+}
+
+impl FixmateCliArgs {
+    pub fn run_with_policy(self, policy: crate::io::RecordPolicy) -> anyhow::Result<()> {
+        crate::fixmate::run_with_profile(
+            self.args,
+            policy,
+            if self.samtools_compat {
+                crate::fixmate::Profile::Samtools
+            } else {
+                crate::fixmate::Profile::Default
+            },
+        )
+    }
+}
+
+/// Update mate coordinates, template lengths, flags and MC/MQ tags in grouped input.
 #[derive(Parser, Debug)]
 pub struct FixmateArgs {
     /// Name-sorted input.
@@ -14,20 +37,24 @@ pub struct FixmateArgs {
     #[arg(value_name = "OUT")]
     pub output: PathBuf,
 
-    /// Remove unmapped reads and secondary/supplementary alignments (samtools -r).
-    #[arg(short = 'r', long = "remove-unpaired")]
+    /// Remove unmapped reads and secondary alignments. Retain mapped orphans.
+    #[arg(
+        short = 'r',
+        long = "remove-unmapped-and-secondary",
+        alias = "remove-unpaired"
+    )]
     pub remove_unpaired: bool,
 
-    /// Add MC (mate CIGAR) and MS (mate score) tags (samtools -m).
-    #[arg(short = 'm', long = "add-mc-ms")]
+    /// Add the ms mate score tag used by markdup.
+    #[arg(short = 'm', long = "add-mate-score", alias = "add-mc-ms")]
     pub add_mc_ms: bool,
 
-    /// Recompute CIGAR alignment from records (samtools -c).
-    #[arg(short = 'c', long = "recompute-cigar")]
+    /// Add the ct template CIGAR tag to the leftmost mapped mate.
+    #[arg(short = 'c', long = "template-cigar", alias = "recompute-cigar")]
     pub recompute_cigar: bool,
 
-    /// Accepted for CLI compatibility. This command runs single-threaded.
-    #[arg(short = '@', long = "threads", default_value_t = 4)]
+    /// BGZF output workers for BAM files (0 or 1 uses synchronous output, maximum 8).
+    #[arg(short = '@', long = "threads", default_value_t = 0)]
     pub threads: usize,
 
     /// Write uncompressed BAM.

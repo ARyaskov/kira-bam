@@ -1,27 +1,29 @@
 use anyhow::{Context, Result};
 use noodles_sam::alignment::RecordBuf;
-use noodles_sam::alignment::record::Flags;
 use noodles_sam::alignment::record::data::field::Tag;
+use noodles_sam::alignment::record::{Flags, MappingQuality};
 use noodles_sam::alignment::record_buf::data::field::Value;
 
 use crate::cli::FixmateArgs;
 use crate::io::{BamReader, BamWriter, PgInfo, RecordPolicy, RecordWriter, append_pg};
 use crate::types::OutputFormat;
 
-const FLAG_PAIRED: u16 = 0x1;
-const FLAG_PROPER_PAIR: u16 = 0x2;
-const FLAG_UNMAP: u16 = 0x4;
-const FLAG_MUNMAP: u16 = 0x8;
-const FLAG_REVERSE: u16 = 0x10;
-const FLAG_MATE_REVERSE: u16 = 0x20;
-const FLAG_SECONDARY: u16 = 0x100;
-const FLAG_SUPPLEMENTARY: u16 = 0x800;
+const MATE_SCORE: Tag = Tag::new(b'm', b's');
+const TEMPLATE_CIGAR: Tag = Tag::new(b'c', b't');
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Profile {
+    #[default]
+    Default,
+    /// Retain samtools' handling of stale pairing flags and missing QUAL.
+    Samtools,
+}
 
 /// Reject input whose mates are not adjacent.
 ///
 /// Grouping below is positional. On a coordinate-sorted file every run is one
-/// record, so every read takes the singleton branch — `MUNMAP` set,
-/// `PROPER_PAIR` cleared — and the output is quietly wrecked.
+/// record, so every read takes the singleton branch and loses its mate
+/// fields.
 fn check_query_grouped(header: &noodles_sam::Header, force: bool) -> Result<()> {
     use noodles_sam::header::record::value::map::header::{group_order, sort_order, tag};
 
@@ -59,6 +61,10 @@ pub fn run(args: FixmateArgs) -> Result<()> {
 }
 
 pub fn run_with_policy(args: FixmateArgs, policy: RecordPolicy) -> Result<()> {
+    run_with_profile(args, policy, Profile::Default)
+}
+
+pub fn run_with_profile(args: FixmateArgs, policy: RecordPolicy, profile: Profile) -> Result<()> {
     let mut reader = BamReader::open_with_reference(&args.input, args.reference.as_deref())
         .context("open input")?;
     let mut header = reader.header().clone();
@@ -70,7 +76,7 @@ pub fn run_with_policy(args: FixmateArgs, policy: RecordPolicy) -> Result<()> {
     } else {
         OutputFormat::Bam
     };
-    let mut writer = BamWriter::create(Some(&args.output), header, fmt)?;
+    let mut writer = BamWriter::create_threaded(Some(&args.output), header, fmt, args.threads)?;
     writer.write_header()?;
 
     // `Option` rather than "empty means no group": a record may legitimately
@@ -84,7 +90,7 @@ pub fn run_with_policy(args: FixmateArgs, policy: RecordPolicy) -> Result<()> {
     while reader.read_record_buf(&mut rec)? {
         let q: Vec<u8> = rec.name().map(|n| n.to_vec()).unwrap_or_default();
         if current_qname.as_ref().is_some_and(|c| *c != q) {
-            flush_group(&mut group, &mut writer, &args, &mut records)?;
+            flush_group(&mut group, &mut writer, &args, profile, &mut records)?;
         }
         current_qname = Some(q);
         // The reader refills `rec` each round, so the group can take ownership
@@ -92,7 +98,7 @@ pub fn run_with_policy(args: FixmateArgs, policy: RecordPolicy) -> Result<()> {
         group.push(std::mem::take(&mut rec));
     }
     if !group.is_empty() {
-        flush_group(&mut group, &mut writer, &args, &mut records)?;
+        flush_group(&mut group, &mut writer, &args, profile, &mut records)?;
     }
     writer.finish()?;
     records.report("fixmate");
@@ -103,36 +109,49 @@ fn flush_group(
     group: &mut Vec<RecordBuf>,
     writer: &mut BamWriter,
     args: &FixmateArgs,
+    profile: Profile,
     records: &mut RecordWriter,
 ) -> Result<()> {
-    let primary: Vec<usize> = (0..group.len())
-        .filter(|&i| {
-            let f = u16::from(group[i].flags());
-            (f & (FLAG_SECONDARY | FLAG_SUPPLEMENTARY)) == 0
-        })
-        .collect();
+    let mut primary = Vec::new();
+    let mut by_segment = [None; 2];
+    for (i, record) in group.iter_mut().enumerate() {
+        normalize_unmapped(record);
+        let flags = record.flags();
+        if !flags.intersects(Flags::SECONDARY | Flags::SUPPLEMENTARY) {
+            primary.push(i);
+            by_segment[usize::from(flags.is_last_segment())] = Some(i);
+        }
+    }
 
-    if primary.len() == 2 {
-        let (a_idx, b_idx) = (primary[0], primary[1]);
-        let (left, right) = group.split_at_mut(b_idx);
-        let a = &mut left[a_idx];
-        let b = &mut right[0];
-        fix_mate_pair(a, b, args)?;
-    } else if primary.len() == 1 {
-        // Singleton: mark as unpaired-mate.
-        let r = &mut group[primary[0]];
-        let mut f = u16::from(r.flags());
-        f |= FLAG_MUNMAP;
-        f &= !FLAG_PROPER_PAIR;
-        *r.flags_mut() = Flags::from(f);
-        *r.template_length_mut() = 0;
+    // With extra primaries samtools syncs each one against the first.
+    // Only reproduce that ambiguous pairing in the compatibility profile.
+    let resolve = primary.len() <= 2 || profile == Profile::Samtools;
+    if resolve && let Some((&first, others)) = primary.split_first() {
+        if others.is_empty() {
+            clear_missing_mate(&mut group[first], profile);
+        }
+        for &other in others {
+            let (a, b) = two_records(group, first, other);
+            fix_mate_pair(a, b, args, profile)?;
+        }
+    }
+
+    // Supplementary alignments point to the opposite segment's primary.
+    // Preserve their own TLEN and do not generate template CIGAR or ms tags.
+    if resolve {
+        for i in 0..group.len() {
+            let flags = group[i].flags();
+            if flags.contains(Flags::SEGMENTED | Flags::SUPPLEMENTARY)
+                && let Some(mate) = by_segment[usize::from(!flags.is_last_segment())]
+            {
+                let (record, mate) = two_records(group, i, mate);
+                sync_mate(record, mate, profile);
+            }
+        }
     }
 
     for r in group.drain(..) {
-        let f = u16::from(r.flags());
-        if args.remove_unpaired
-            && ((f & FLAG_UNMAP) != 0 || ((f & FLAG_PAIRED) != 0 && (f & FLAG_MUNMAP) != 0))
-        {
+        if args.remove_unpaired && r.flags().intersects(Flags::UNMAPPED | Flags::SECONDARY) {
             records.filtered();
             continue;
         }
@@ -141,43 +160,109 @@ fn flush_group(
     Ok(())
 }
 
-fn fix_mate_pair(a: &mut RecordBuf, b: &mut RecordBuf, args: &FixmateArgs) -> Result<()> {
-    let a_flags = u16::from(a.flags());
-    let b_flags = u16::from(b.flags());
-    let a_unmap = (a_flags & FLAG_UNMAP) != 0;
-    let b_unmap = (b_flags & FLAG_UNMAP) != 0;
-    let a_reverse = (a_flags & FLAG_REVERSE) != 0;
-    let b_reverse = (b_flags & FLAG_REVERSE) != 0;
+fn two_records(group: &mut [RecordBuf], a: usize, b: usize) -> (&mut RecordBuf, &mut RecordBuf) {
+    if a < b {
+        let (left, right) = group.split_at_mut(b);
+        (&mut left[a], &mut right[0])
+    } else {
+        let (left, right) = group.split_at_mut(a);
+        (&mut right[0], &mut left[b])
+    }
+}
 
-    // Cross-set mate reference/position.
-    *a.mate_reference_sequence_id_mut() = b.reference_sequence_id();
-    *a.mate_alignment_start_mut() = b.alignment_start();
-    *b.mate_reference_sequence_id_mut() = a.reference_sequence_id();
-    *b.mate_alignment_start_mut() = a.alignment_start();
+fn normalize_unmapped(record: &mut RecordBuf) {
+    if !record.flags().is_unmapped() {
+        return;
+    }
+    *record.mapping_quality_mut() = Some(MappingQuality::MIN);
+    record.cigar_mut().as_mut().clear();
+    if record.reference_sequence_id().is_none() {
+        *record.alignment_start_mut() = None;
+    }
+    for tag in [
+        Tag::EDIT_DISTANCE,
+        Tag::MISMATCHED_POSITIONS,
+        Tag::new(b'C', b'G'),
+        Tag::new(b'S', b'M'),
+    ] {
+        record.data_mut().remove(&tag);
+    }
+}
 
-    // Cross-set mate strand and mate-unmap bits.
-    let mut na = a_flags;
-    let mut nb = b_flags;
-    if b_reverse {
-        na |= FLAG_MATE_REVERSE;
-    } else {
-        na &= !FLAG_MATE_REVERSE;
+fn clear_missing_mate(record: &mut RecordBuf, profile: Profile) {
+    *record.mate_reference_sequence_id_mut() = None;
+    *record.mate_alignment_start_mut() = None;
+    *record.template_length_mut() = 0;
+    let flags = record.flags_mut();
+    flags.remove(Flags::MATE_REVERSE_COMPLEMENTED | Flags::PROPERLY_SEGMENTED);
+    if profile == Profile::Default {
+        if flags.is_segmented() {
+            flags.insert(Flags::MATE_UNMAPPED);
+        }
+        for tag in [
+            Tag::MATE_CIGAR,
+            Tag::MATE_MAPPING_QUALITY,
+            MATE_SCORE,
+            TEMPLATE_CIGAR,
+        ] {
+            record.data_mut().remove(&tag);
+        }
     }
-    if a_reverse {
-        nb |= FLAG_MATE_REVERSE;
-    } else {
-        nb &= !FLAG_MATE_REVERSE;
+}
+
+fn sync_mate(record: &mut RecordBuf, mate: &RecordBuf, profile: Profile) {
+    *record.mate_reference_sequence_id_mut() = mate.reference_sequence_id();
+    *record.mate_alignment_start_mut() = mate.alignment_start();
+    let mate_unmapped = mate.flags().is_unmapped();
+    let flags = record.flags_mut();
+    flags.set(
+        Flags::MATE_REVERSE_COMPLEMENTED,
+        mate.flags().is_reverse_complemented(),
+    );
+    if mate_unmapped || profile == Profile::Default {
+        flags.set(Flags::MATE_UNMAPPED, mate_unmapped);
     }
-    if b_unmap {
-        na |= FLAG_MUNMAP;
-    } else {
-        na &= !FLAG_MUNMAP;
+    if !mate_unmapped {
+        let mq = mate.mapping_quality().map_or(255, u8::from);
+        record
+            .data_mut()
+            .insert(Tag::MATE_MAPPING_QUALITY, Value::UInt8(mq));
+    } else if profile == Profile::Default {
+        record.data_mut().remove(&Tag::MATE_MAPPING_QUALITY);
     }
-    if a_unmap {
-        nb |= FLAG_MUNMAP;
-    } else {
-        nb &= !FLAG_MUNMAP;
+    if !mate_unmapped || !record.flags().is_unmapped() {
+        let cigar = format_cigar(mate);
+        let cigar = if cigar.is_empty() { "*".into() } else { cigar };
+        record
+            .data_mut()
+            .insert(Tag::MATE_CIGAR, Value::String(cigar.into()));
+    } else if profile == Profile::Default {
+        record.data_mut().remove(&Tag::MATE_CIGAR);
     }
+}
+
+fn fix_mate_pair(
+    a: &mut RecordBuf,
+    b: &mut RecordBuf,
+    args: &FixmateArgs,
+    profile: Profile,
+) -> Result<()> {
+    let a_unmap = a.flags().is_unmapped();
+    let b_unmap = b.flags().is_unmapped();
+    let a_reverse = a.flags().is_reverse_complemented();
+    let b_reverse = b.flags().is_reverse_complemented();
+    // Place an unmapped record next to its mapped mate after coordinate sort.
+    if a_unmap && !b_unmap {
+        *a.reference_sequence_id_mut() = b.reference_sequence_id();
+        *a.alignment_start_mut() = b.alignment_start();
+    } else if b_unmap && !a_unmap {
+        *b.reference_sequence_id_mut() = a.reference_sequence_id();
+        *b.alignment_start_mut() = a.alignment_start();
+    }
+    a.flags_mut().insert(Flags::SEGMENTED);
+    b.flags_mut().insert(Flags::SEGMENTED);
+    sync_mate(a, b, profile);
+    sync_mate(b, a, profile);
 
     let same_ref = a.reference_sequence_id() == b.reference_sequence_id()
         && a.reference_sequence_id().is_some();
@@ -205,26 +290,33 @@ fn fix_mate_pair(a: &mut RecordBuf, b: &mut RecordBuf, args: &FixmateArgs) -> Re
     // Geometry can invalidate an aligner's proper-pair decision. It cannot
     // establish one without the aligner's library and insert size model.
     if !inward {
-        na &= !FLAG_PROPER_PAIR;
-        nb &= !FLAG_PROPER_PAIR;
+        a.flags_mut().remove(Flags::PROPERLY_SEGMENTED);
+        b.flags_mut().remove(Flags::PROPERLY_SEGMENTED);
+    }
+    if args.remove_unpaired && b_unmap {
+        a.flags_mut().remove(Flags::MATE_REVERSE_COMPLEMENTED);
+    }
+    if args.remove_unpaired && a_unmap {
+        b.flags_mut().remove(Flags::MATE_REVERSE_COMPLEMENTED);
     }
 
-    *a.flags_mut() = Flags::from(na);
-    *b.flags_mut() = Flags::from(nb);
-
-    *a.template_length_mut() = a_len;
-    *b.template_length_mut() = b_len;
+    let mate_unmapped = a.flags().is_mate_unmapped() || b.flags().is_mate_unmapped();
+    *a.template_length_mut() = if mate_unmapped { 0 } else { a_len };
+    *b.template_length_mut() = if mate_unmapped { 0 } else { b_len };
 
     if args.add_mc_ms {
-        add_mc_ms_tags(a, b);
+        let a_ms = quality_sum_filtered(a, profile);
+        let b_ms = quality_sum_filtered(b, profile);
+        a.data_mut().insert(MATE_SCORE, Value::UInt32(b_ms));
+        b.data_mut().insert(MATE_SCORE, Value::UInt32(a_ms));
     }
-    // MC describes the mate's alignment; an unmapped mate has none, and a
-    // stale MC left behind is read as a real CIGAR by anything downstream.
-    if b_unmap {
-        a.data_mut().remove(&Tag::MATE_CIGAR);
-    }
-    if a_unmap {
-        b.data_mut().remove(&Tag::MATE_CIGAR);
+    if args.recompute_cigar {
+        if same_ref && !a_unmap && !b_unmap {
+            write_template_cigar(a, b);
+        } else if profile == Profile::Default {
+            a.data_mut().remove(&TEMPLATE_CIGAR);
+            b.data_mut().remove(&TEMPLATE_CIGAR);
+        }
     }
     Ok(())
 }
@@ -240,25 +332,37 @@ fn five_prime_boundary(rec: &RecordBuf, reverse: bool) -> Option<i64> {
     }
 }
 
-fn add_mc_ms_tags(a: &mut RecordBuf, b: &mut RecordBuf) {
-    // MC = mate CIGAR string
-    let a_cigar = format_cigar(a);
-    let b_cigar = format_cigar(b);
-    if !b_cigar.is_empty() {
-        a.data_mut()
-            .insert(Tag::MATE_CIGAR, Value::String(b_cigar.into()));
-    }
-    if !a_cigar.is_empty() {
-        b.data_mut()
-            .insert(Tag::MATE_CIGAR, Value::String(a_cigar.into()));
-    }
-    // MS = sum of mate base quality scores (capped at >=15 to match samtools convention)
-    let a_ms = quality_sum_filtered(a);
-    let b_ms = quality_sum_filtered(b);
-    a.data_mut()
-        .insert(Tag::new(b'm', b's'), Value::Int32(b_ms as i32));
-    b.data_mut()
-        .insert(Tag::new(b'm', b's'), Value::Int32(a_ms as i32));
+fn write_template_cigar(a: &mut RecordBuf, b: &mut RecordBuf) {
+    let (left, right) = if a.alignment_start() <= b.alignment_start() {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    let Some((left_end, right_start)) = left.alignment_end().zip(right.alignment_start()) else {
+        return;
+    };
+    let prefix = |rec: &RecordBuf| {
+        let flags = rec.flags();
+        (
+            if flags.is_first_segment() { '1' } else { '2' },
+            if flags.is_reverse_complemented() {
+                'R'
+            } else {
+                'F'
+            },
+        )
+    };
+    let (ls, lstrand) = prefix(left);
+    let (rs, rstrand) = prefix(right);
+    let gap = right_start.get() as i64 - 1 - left_end.get() as i64;
+    let ct = format!(
+        "{ls}{lstrand}{}{gap}T{rs}{rstrand}{}",
+        format_cigar(left),
+        format_cigar(right)
+    );
+    left.data_mut()
+        .insert(TEMPLATE_CIGAR, Value::String(ct.into()));
+    right.data_mut().remove(&TEMPLATE_CIGAR);
 }
 
 fn format_cigar(rec: &RecordBuf) -> String {
@@ -282,11 +386,14 @@ fn format_cigar(rec: &RecordBuf) -> String {
     s
 }
 
-fn quality_sum_filtered(rec: &RecordBuf) -> u32 {
-    rec.quality_scores()
-        .as_ref()
+fn quality_sum_filtered(rec: &RecordBuf, profile: Profile) -> u32 {
+    let qualities = rec.quality_scores().as_ref();
+    if profile == Profile::Samtools && qualities.is_empty() {
+        // BAM encodes an absent QUAL vector with one 255 sentinel per base.
+        return (rec.sequence().as_ref().len() as u32).wrapping_mul(u32::from(u8::MAX));
+    }
+    qualities
         .iter()
-        .filter(|&&q| q >= 15)
-        .map(|&q| q as u32)
-        .sum()
+        .filter(|&&q| q >= 15 && (q != u8::MAX || profile == Profile::Samtools))
+        .fold(0u32, |sum, &q| sum.wrapping_add(u32::from(q)))
 }

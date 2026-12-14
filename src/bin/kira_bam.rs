@@ -5,11 +5,11 @@ use std::process::ExitCode;
 use kira_bam::cli::{
     AddReplaceRgArgs, AmpliconclipArgs, AmpliconstatsArgs, BedcovArgs, CalmdArgs, CatArgs,
     CollateArgs, ConsensusArgs, CoverageArgs, DepthArgs, DictArgs, FaidxArgs, FastqArgs,
-    FixmateArgs, FlagstatArgs, FqidxArgs, HeadArgs, IdxstatsArgs, ImportArgs, IndexArgs, MergeArgs,
-    QuickcheckArgs, ReheaderArgs, SamplesArgs, SortArgs, SplitArgs, StatsArgs, TviewArgs, ViewArgs,
+    FlagstatArgs, FqidxArgs, HeadArgs, IdxstatsArgs, ImportArgs, IndexArgs, MergeArgs,
+    ReheaderArgs, SamplesArgs, SortArgs, SplitArgs, StatsArgs, TviewArgs, ViewArgs,
     cmd_ampliconstats, cmd_bedcov, cmd_cat, cmd_dict, cmd_faidx, cmd_fastq, cmd_flagstat,
-    cmd_fqidx, cmd_head, cmd_idxstats, cmd_import, cmd_index, cmd_merge, cmd_quickcheck,
-    cmd_samples, cmd_stats, cmd_tview,
+    cmd_fqidx, cmd_head, cmd_idxstats, cmd_import, cmd_index, cmd_merge, cmd_samples, cmd_stats,
+    cmd_tview,
 };
 
 #[derive(Parser)]
@@ -56,9 +56,9 @@ enum Commands {
     Index(IndexArgs),
     Merge(MergeArgs),
     Markdup(kira_bam::cli::args::markdup::MarkdupCliArgs),
-    Fixmate(EncodeArgs<FixmateArgs>),
+    Fixmate(EncodeArgs<kira_bam::cli::args::fixmate::FixmateCliArgs>),
     Idxstats(IdxstatsArgs),
-    Quickcheck(QuickcheckArgs),
+    Quickcheck(kira_bam::cli::args::quickcheck::QuickcheckCliArgs),
     Depth {
         #[command(flatten)]
         args: DepthArgs,
@@ -146,7 +146,10 @@ fn main() -> Result<ExitCode> {
     match result {
         Ok(()) => Ok(ExitCode::SUCCESS),
         Err(e) if kira_bam::io::is_broken_pipe(&e) => Ok(ExitCode::SUCCESS),
-        Err(e) if e.is::<kira_bam::quickcheck::CheckFailures>() => Ok(ExitCode::FAILURE),
+        Err(e) if e.is::<kira_bam::quickcheck::CheckFailures>() => {
+            let failure = e.downcast::<kira_bam::quickcheck::CheckFailures>()?;
+            Ok(ExitCode::from(failure.exit_code()))
+        }
         Err(e) => Err(e),
     }
 }
@@ -159,9 +162,13 @@ fn dispatch(command: Commands) -> Result<()> {
         Commands::Index(a) => cmd_index(a),
         Commands::Merge(a) => cmd_merge(a),
         Commands::Markdup(a) => a.run(),
-        Commands::Fixmate(a) => a.run(kira_bam::fixmate::run_with_policy),
+        Commands::Fixmate(a) => {
+            a.run(kira_bam::cli::args::fixmate::FixmateCliArgs::run_with_policy)
+        }
         Commands::Idxstats(a) => cmd_idxstats(a),
-        Commands::Quickcheck(a) => cmd_quickcheck(a),
+        Commands::Quickcheck(a) => {
+            kira_bam::cli::commands::quickcheck::cmd_quickcheck_with_options(a)
+        }
         Commands::Depth {
             args,
             samtools_compat,

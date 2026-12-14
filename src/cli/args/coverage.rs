@@ -29,7 +29,7 @@ pub struct CoverageArgs {
     pub no_header: bool,
 
     /// Comma-separated subset of columns to print (samtools issue #1664).
-    /// Accepts: rname,startpos,endpos,numreads,covbases,coverage,meandepth,meanbaseq,meanmapq
+    /// Accepts: rname,startpos,endpos,numreads,covbases,coverage,meandepth,meanbaseq,meanmapq,missingbaseq,missingmapq
     #[arg(long = "columns")]
     pub columns: Option<String>,
 

@@ -241,11 +241,97 @@ fn mpileup_baq_mode_matches_samtools() {
     assert!(expected.status.success(), "{expected:?}");
     assert!(!expected.stdout.is_empty());
     let result = std::process::Command::new(env!("CARGO_BIN_EXE_kira-bam"))
-        .args(["mpileup", "--baq", "-f"])
+        .args(["mpileup", "-f"])
         .arg(&fasta)
         .arg(&sam)
         .output()
         .unwrap();
     assert!(result.status.success(), "{result:?}");
     assert_eq!(result.stdout, expected.stdout);
+
+    let native = std::process::Command::new(env!("CARGO_BIN_EXE_kira-bam"))
+        .args(["mpileup", "-B", "-f"])
+        .arg(&fasta)
+        .arg(&sam)
+        .output()
+        .unwrap();
+    let st_no_baq = std::process::Command::new(&samtools)
+        .args(["mpileup", "-B", "-f"])
+        .arg(&fasta)
+        .arg(&sam)
+        .output()
+        .unwrap();
+    assert!(native.status.success(), "{native:?}");
+    assert!(st_no_baq.status.success(), "{st_no_baq:?}");
+    assert_eq!(native.stdout, st_no_baq.stdout);
+    assert_ne!(
+        native.stdout, expected.stdout,
+        "the fixture must exercise BAQ"
+    );
+
+    let bam = dir.path().join("input.bam");
+    let encoded = std::process::Command::new(&samtools)
+        .args(["view", "-b", "-o"])
+        .arg(&bam)
+        .arg(&sam)
+        .output()
+        .unwrap();
+    assert!(encoded.status.success(), "{encoded:?}");
+    let indexed = std::process::Command::new(&samtools)
+        .arg("index")
+        .arg(&bam)
+        .output()
+        .unwrap();
+    assert!(indexed.status.success(), "{indexed:?}");
+    for region in ["chr1:3-9", "chr1:12-14"] {
+        let run = |program: &std::ffi::OsStr| {
+            std::process::Command::new(program)
+                .args(["mpileup", "-a", "-r", region, "-f"])
+                .arg(&fasta)
+                .arg(&bam)
+                .output()
+                .unwrap()
+        };
+        let expected = run(&samtools);
+        let actual = run(std::ffi::OsStr::new(env!("CARGO_BIN_EXE_kira-bam")));
+        assert!(
+            actual.status.success() && expected.status.success(),
+            "{actual:?}, {expected:?}"
+        );
+        assert_eq!(actual.stdout, expected.stdout, "{region}");
+        assert_eq!(
+            expected.stdout.is_empty(),
+            region == "chr1:12-14",
+            "{region}"
+        );
+    }
+    // Intersecting requests become one query, disjoint ones remain indexed
+    // and follow reference order regardless of CLI order.
+    let actual = std::process::Command::new(env!("CARGO_BIN_EXE_kira-bam"))
+        .args([
+            "mpileup",
+            "-a",
+            "-r",
+            "chr1:12-14",
+            "-r",
+            "chr1:4-9",
+            "-r",
+            "chr1:3-5",
+            "-f",
+        ])
+        .arg(&fasta)
+        .arg(&bam)
+        .output()
+        .unwrap();
+    let oracle = std::process::Command::new(&samtools)
+        .args(["mpileup", "-a", "-r", "chr1:3-9", "-f"])
+        .arg(&fasta)
+        .arg(&bam)
+        .output()
+        .unwrap();
+    assert!(
+        actual.status.success() && oracle.status.success(),
+        "{actual:?} {oracle:?}"
+    );
+    assert_eq!(actual.stdout, oracle.stdout);
 }

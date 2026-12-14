@@ -6,11 +6,10 @@ use kira_bam::cli::{
     AddReplaceRgArgs, AmpliconclipArgs, AmpliconstatsArgs, BedcovArgs, CalmdArgs, CatArgs,
     CollateArgs, ConsensusArgs, CoverageArgs, DepthArgs, DictArgs, FaidxArgs, FastqArgs,
     FixmateArgs, FlagstatArgs, FqidxArgs, HeadArgs, IdxstatsArgs, ImportArgs, IndexArgs, MergeArgs,
-    MpileupArgs, QuickcheckArgs, ReheaderArgs, SamplesArgs, SortArgs, SplitArgs, StatsArgs,
-    TviewArgs, ViewArgs, cmd_ampliconstats, cmd_bedcov, cmd_cat, cmd_consensus, cmd_coverage,
-    cmd_depth, cmd_dict, cmd_faidx, cmd_fastq, cmd_flagstat, cmd_fqidx, cmd_head, cmd_idxstats,
-    cmd_import, cmd_index, cmd_merge, cmd_mpileup, cmd_quickcheck, cmd_samples, cmd_stats,
-    cmd_tview,
+    QuickcheckArgs, ReheaderArgs, SamplesArgs, SortArgs, SplitArgs, StatsArgs, TviewArgs, ViewArgs,
+    cmd_ampliconstats, cmd_bedcov, cmd_cat, cmd_dict, cmd_faidx, cmd_fastq, cmd_flagstat,
+    cmd_fqidx, cmd_head, cmd_idxstats, cmd_import, cmd_index, cmd_merge, cmd_quickcheck,
+    cmd_samples, cmd_stats, cmd_tview,
 };
 
 #[derive(Parser)]
@@ -60,8 +59,20 @@ enum Commands {
     Fixmate(EncodeArgs<FixmateArgs>),
     Idxstats(IdxstatsArgs),
     Quickcheck(QuickcheckArgs),
-    Depth(DepthArgs),
-    Coverage(CoverageArgs),
+    Depth {
+        #[command(flatten)]
+        args: DepthArgs,
+        /// Emit zero-depth rows within alignments even without -a.
+        #[arg(long)]
+        samtools_compat: bool,
+    },
+    Coverage {
+        #[command(flatten)]
+        args: CoverageArgs,
+        /// How to report unavailable quality values after samtools filtering.
+        #[arg(long, value_enum, default_value = "samtools")]
+        quality_policy: kira_bam::coverage::QualityPolicy,
+    },
     Stats(StatsArgs),
     Fastq(FastqArgs),
     Calmd {
@@ -80,8 +91,17 @@ enum Commands {
     Collate(EncodeArgs<CollateArgs>),
     Bedcov(BedcovArgs),
     Samples(SamplesArgs),
-    Consensus(ConsensusArgs),
-    Mpileup(MpileupArgs),
+    Consensus {
+        #[command(flatten)]
+        args: ConsensusArgs,
+        /// Calling rule for each column.
+        #[arg(long, value_enum, default_value = "majority")]
+        mode: kira_bam::consensus::Mode,
+        /// Emit supported insertions and omit supported deleted bases.
+        #[arg(long)]
+        indels: bool,
+    },
+    Mpileup(kira_bam::cli::args::mpileup::MpileupCliArgs),
     Faidx(FaidxArgs),
     Fqidx(FqidxArgs),
     Ampliconclip(EncodeArgs<AmpliconclipArgs>),
@@ -142,8 +162,14 @@ fn dispatch(command: Commands) -> Result<()> {
         Commands::Fixmate(a) => a.run(kira_bam::fixmate::run_with_policy),
         Commands::Idxstats(a) => cmd_idxstats(a),
         Commands::Quickcheck(a) => cmd_quickcheck(a),
-        Commands::Depth(a) => cmd_depth(a),
-        Commands::Coverage(a) => cmd_coverage(a),
+        Commands::Depth {
+            args,
+            samtools_compat,
+        } => kira_bam::depth::run_with_span_zeros(args, samtools_compat),
+        Commands::Coverage {
+            args,
+            quality_policy,
+        } => kira_bam::coverage::run_with_policy(args, quality_policy),
         Commands::Stats(a) => cmd_stats(a),
         Commands::Fastq(a) => cmd_fastq(a),
         Commands::Calmd {
@@ -166,8 +192,10 @@ fn dispatch(command: Commands) -> Result<()> {
         Commands::Collate(a) => a.run(kira_bam::collate::run_with_policy),
         Commands::Bedcov(a) => cmd_bedcov(a),
         Commands::Samples(a) => cmd_samples(a),
-        Commands::Consensus(a) => cmd_consensus(a),
-        Commands::Mpileup(a) => cmd_mpileup(a),
+        Commands::Consensus { args, mode, indels } => {
+            kira_bam::consensus::run_with_mode(args, mode, indels)
+        }
+        Commands::Mpileup(a) => a.run(),
         Commands::Faidx(a) => cmd_faidx(a),
         Commands::Fqidx(a) => cmd_fqidx(a),
         Commands::Ampliconclip(a) => a.run(kira_bam::ampliconclip::run_with_policy),

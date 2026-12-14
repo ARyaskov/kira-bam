@@ -26,11 +26,12 @@
 //! SEQ is stored reference-forward in BAM, so no complementing is done: only
 //! case and punctuation change with strand, exactly like samtools.
 
-use std::sync::Arc;
+use std::{collections::HashMap, hash::BuildHasherDefault, sync::Arc};
 
 use anyhow::Result;
 use noodles_sam::alignment::RecordBuf;
 use noodles_sam::alignment::record::cigar::op::Kind;
+use rustc_hash::FxHasher;
 
 use crate::io::RecordSource;
 
@@ -58,6 +59,13 @@ pub struct PileupObs {
     /// `None` almost everywhere. Shared with the read's retained run, so
     /// materializing a column is a cheap `Arc` clone, not a per-column copy.
     pub ins: Option<Arc<[u8]>>,
+    /// Minimum quality across the inserted bases; 255 denotes missing quality.
+    pub ins_min_qual: Option<u8>,
+    /// Insertion before the first reference-consuming operation, anchored
+    /// immediately before this observation for callers that emit sequence.
+    pub leading_ins: Option<Arc<[u8]>>,
+    /// Minimum quality across the leading inserted bases.
+    pub leading_ins_min_qual: Option<u8>,
     /// `-N` attached to this observation: `N` deleted reference bases follow
     /// the insertion text — a compound I+D on one entry renders
     /// `+N<ins>-N<del>`, insertion first, exactly like htslib's single
@@ -97,7 +105,7 @@ struct Run {
     kind: RunKind,
     /// `+N`/`-N` indel markup riding on this run's LAST observation (the
     /// base the following I/D op attaches to). `None` almost everywhere.
-    end_ins: Option<Arc<[u8]>>,
+    end_ins: Option<Insertion>,
     end_del_len: Option<usize>,
 }
 
@@ -106,9 +114,15 @@ enum RunKind {
     /// M/=/X: aligned bases at `seq`/`qual` offsets `base_off .. base_off+len`.
     Match { base_off: usize },
     /// D: `*` entries carrying the quality of the base after the deletion.
-    Del { qual: u8 },
+    Del { base_off: usize },
     /// N: `>`/`<` entries carrying the quality of the base after the skip.
-    Skip { qual: u8 },
+    Skip { base_off: usize },
+}
+
+#[derive(Debug)]
+struct Insertion {
+    bases: Arc<[u8]>,
+    min_qual: u8,
 }
 
 #[derive(Debug, Default)]
@@ -124,44 +138,60 @@ pub struct ActiveRead {
     ref_len: usize,
     /// Full SEQ in query order, including inserted and clipped bases.
     seq: Vec<u8>,
-    /// Quality scores in query order; empty when the record has none.
+    /// Quality scores in query order, using 255 when only QUAL is missing.
     qual: Vec<u8>,
     /// Compact reference-consuming runs in order.
     runs: Vec<Run>,
-    overlap_name: Vec<u8>,
+    run_at: usize,
+    leading_ins: Option<Insertion>,
+    overlap_name: Option<Arc<[u8]>>,
 }
 
 impl ActiveRead {
     /// The transient observation at reference offset `off` (0-based from the
     /// read's start), or `None` when no run covers it or the base fails `-Q`.
-    fn observe(&self, off: usize, min_baseq: u8) -> Option<PileupObs> {
-        let i = self.runs.partition_point(|r| r.start <= off);
-        let run = self.runs.get(i.checked_sub(1)?)?;
-        if off >= run.start + run.len {
-            // A SEQ shorter than the CIGAR's M span leaves no run here.
+    fn observe(&mut self, off: usize, min_baseq: u8) -> Option<PileupObs> {
+        while self
+            .runs
+            .get(self.run_at)
+            .is_some_and(|run| run.start + run.len <= off)
+        {
+            self.run_at += 1;
+        }
+        let run = self.runs.get(self.run_at)?;
+        if off < run.start {
             return None;
         }
         let last = off + 1 == run.start + run.len;
         let (base, qual, kind) = match run.kind {
             RunKind::Match { base_off } => {
                 let qi = base_off + (off - run.start);
-                let b = *self.seq.get(qi)?;
-                let q = self.qual.get(qi).copied().unwrap_or(0);
+                let (b, q) = if self.seq.is_empty() {
+                    // mpileup -Q 0 represents SEQ=* as unknown, with Q0.
+                    (b'N', 0)
+                } else {
+                    (*self.seq.get(qi)?, crate::quality::base(&self.qual, qi))
+                };
                 (if q < min_baseq { 0 } else { b }, q, ObsKind::Base)
             }
-            RunKind::Del { qual } => (
-                if qual < min_baseq { 0 } else { b'*' },
-                qual,
-                ObsKind::Deletion,
-            ),
-            RunKind::Skip { qual } => {
-                let b = if self.reverse { b'<' } else { b'>' };
-                (if qual < min_baseq { 0 } else { b }, qual, ObsKind::RefSkip)
+            RunKind::Del { base_off } | RunKind::Skip { base_off } => {
+                let q = if base_off < self.seq.len() {
+                    crate::quality::base(&self.qual, base_off)
+                } else {
+                    0
+                };
+                let (base, kind) = match run.kind {
+                    RunKind::Del { .. } => (b'*', ObsKind::Deletion),
+                    _ => (if self.reverse { b'<' } else { b'>' }, ObsKind::RefSkip),
+                };
+                (if q < min_baseq { 0 } else { base }, q, kind)
             }
         };
         if base == 0 {
             return None; // filtered: not an observation
         }
+        let insertion = run.end_ins.as_ref().filter(|_| last);
+        let leading_ins = self.leading_ins.as_ref().filter(|_| off == 0);
         Some(PileupObs {
             base,
             qual,
@@ -170,7 +200,10 @@ impl ActiveRead {
             is_start: off == 0,
             is_end: off + 1 == self.ref_len,
             kind,
-            ins: if last { run.end_ins.clone() } else { None },
+            ins: insertion.map(|ins| Arc::clone(&ins.bases)),
+            ins_min_qual: insertion.map(|ins| ins.min_qual),
+            leading_ins: leading_ins.map(|ins| Arc::clone(&ins.bases)),
+            leading_ins_min_qual: leading_ins.map(|ins| ins.min_qual),
             del_len: if last { run.end_del_len } else { None },
         })
     }
@@ -185,6 +218,7 @@ pub struct PileupIter {
     cur: RecordBuf,
     /// `cur` belongs to a later position or contig and must not be read over.
     held: bool,
+    eof: bool,
     /// Where the held record starts. Lets an empty window jump straight to the
     /// next event — the next contig, or the far side of a coverage gap —
     /// instead of stepping one reference base at a time.
@@ -197,6 +231,10 @@ pub struct PileupIter {
     min_mapq: u8,
     min_baseq: u8,
     adjust_overlaps: bool,
+    count_orphans: bool,
+    max_depth: usize,
+    // Active-read indices stay current as expired reads are removed.
+    pending_mates: HashMap<Arc<[u8]>, usize, BuildHasherDefault<FxHasher>>,
 }
 
 impl PileupIter {
@@ -207,6 +245,7 @@ impl PileupIter {
             free: Vec::new(),
             cur: RecordBuf::default(),
             held: false,
+            eof: false,
             held_tid: 0,
             held_pos: 0,
             current_tid: None,
@@ -215,11 +254,24 @@ impl PileupIter {
             min_mapq,
             min_baseq,
             adjust_overlaps: false,
+            count_orphans: true,
+            max_depth: usize::MAX,
+            pending_mates: HashMap::default(),
         }
     }
 
     pub(crate) fn with_overlap_adjustment(mut self, enabled: bool) -> Self {
         self.adjust_overlaps = enabled;
+        self
+    }
+
+    pub(crate) fn with_mpileup_filters(mut self, count_orphans: bool, max_depth: u32) -> Self {
+        self.count_orphans = count_orphans;
+        self.max_depth = if max_depth == 0 {
+            usize::MAX
+        } else {
+            max_depth as usize
+        };
         self
     }
 
@@ -229,7 +281,12 @@ impl PileupIter {
             self.held = false;
             return Ok(true);
         }
-        self.reader.read_record_buf(&mut self.cur)
+        if self.eof {
+            return Ok(false);
+        }
+        let read = self.reader.read_record_buf(&mut self.cur)?;
+        self.eof = !read;
+        Ok(read)
     }
 
     /// Park `cur` until the sweep reaches it, remembering where that is.
@@ -253,6 +310,10 @@ impl PileupIter {
             // Pull in records that start at or before current_pos for current_tid.
             // Exits either at EOF or having parked one record via `hold`.
             loop {
+                // HTSlib admits a read fetched at a later position before it
+                // drains the intervening columns. The parked read gets that
+                // same allowance, even when the window is already at capacity.
+                let ahead = self.held;
                 if !self.fetch_next()? {
                     break;
                 }
@@ -262,12 +323,10 @@ impl PileupIter {
                 // the 0x704 mask; SUPPLEMENTARY (0x800) is retained. Hardcoded
                 // in the shared engine — the flag set mpileup and consensus
                 // are built around.
-                if (flags & 0x704) != 0 {
+                if (flags & 0x704) != 0 || (!self.count_orphans && flags & 0x3 == 0x1) {
                     continue;
                 }
-                if let Some(mq) = self.cur.mapping_quality()
-                    && u8::from(mq) < self.min_mapq
-                {
+                if crate::quality::mapq(&self.cur) < self.min_mapq {
                     continue;
                 }
                 let tid = match self.cur.reference_sequence_id() {
@@ -304,10 +363,20 @@ impl PileupIter {
                     self.hold(tid, start);
                     break;
                 }
+                if !ahead && self.active.len() >= self.max_depth {
+                    if self.adjust_overlaps
+                        && flags & 0x2 != 0
+                        && let Some(name) = self.cur.name()
+                        && let Some(i) = self.pending_mates.remove(name.as_ref() as &[u8])
+                    {
+                        self.active[i].overlap_name = None;
+                    }
+                    continue;
+                }
                 let mut ar = self.free.pop().unwrap_or_default();
                 match decode_active(&self.cur, &mut ar) {
                     Ok(()) => {
-                        ar.overlap_name.clear();
+                        ar.overlap_name = None;
                         if self.adjust_overlaps
                             && flags & 0xa == 0x2
                             && self
@@ -317,17 +386,19 @@ impl PileupIter {
                             && let Some(name) = self.cur.name()
                         {
                             let name: &[u8] = name.as_ref();
-                            if let Some(mate) = self.active.iter_mut().rev().find(|mate| {
-                                mate.end >= start && mate.overlap_name.as_slice() == name
-                            }) {
-                                adjust_overlap(mate, &mut ar);
-                                mate.overlap_name.clear();
+                            if let Some(index) = self.pending_mates.remove(name) {
+                                let mate = &mut self.active[index];
+                                adjust_overlap(mate, &mut ar, name);
+                                mate.overlap_name = None;
                             } else if self
                                 .cur
                                 .mate_alignment_start()
                                 .is_none_or(|pos| (start..=ar.end).contains(&usize::from(pos)))
                             {
-                                ar.overlap_name.extend_from_slice(name);
+                                let name: Arc<[u8]> = Arc::from(name);
+                                self.pending_mates
+                                    .insert(Arc::clone(&name), self.active.len());
+                                ar.overlap_name = Some(name);
                             }
                         }
                         self.active.push(ar);
@@ -363,7 +434,7 @@ impl PileupIter {
             self.current_pos += 1;
 
             col.clear();
-            for a in &self.active {
+            for a in &mut self.active {
                 let offset = pos as i64 - a.ref_start as i64;
                 if offset >= 0 {
                     // Deletions (`*`) and reference skips (`>`/`<`) are
@@ -392,8 +463,17 @@ impl PileupIter {
         let mut keep = 0;
         for i in 0..self.active.len() {
             if self.active[i].end >= pos {
-                self.active.swap(keep, i);
+                if keep != i {
+                    self.active.swap(keep, i);
+                    if let Some(name) = &self.active[keep].overlap_name
+                        && let Some(index) = self.pending_mates.get_mut(name.as_ref())
+                    {
+                        *index = keep;
+                    }
+                }
                 keep += 1;
+            } else if let Some(name) = self.active[i].overlap_name.take() {
+                self.pending_mates.remove(name.as_ref());
             }
         }
         for dead in self.active.drain(keep..) {
@@ -402,11 +482,11 @@ impl PileupIter {
     }
 }
 
-fn adjust_overlap(left: &mut ActiveRead, right: &mut ActiveRead) {
+fn adjust_overlap(left: &mut ActiveRead, right: &mut ActiveRead, name: &[u8]) {
     let start = right.ref_start;
     let end = left.end.min(right.end);
     // Use the same deterministic name hash as htslib for equal-quality ties.
-    let hash = left.overlap_name.iter().fold(0u32, |hash, &byte| {
+    let hash = name.iter().fold(0u32, |hash, &byte| {
         hash.wrapping_mul(31).wrapping_add(u32::from(byte))
     });
     let hash = hash.wrapping_add(!(hash << 15));
@@ -478,6 +558,7 @@ fn recycle(free: &mut Vec<ActiveRead>, mut buf: ActiveRead) {
     buf.seq.clear();
     buf.qual.clear();
     buf.runs.clear();
+    buf.leading_ins = None;
     free.push(buf);
 }
 
@@ -493,7 +574,7 @@ fn decode_active(rec: &RecordBuf, ar: &mut ActiveRead) -> std::result::Result<()
     let reverse = (u16::from(rec.flags()) & 0x10) != 0;
     // noodles maps the MAPQ-255 "unavailable" marker to `None`; samtools
     // renders it as the 126 cap (`~`), never as 0.
-    let mapq = rec.mapping_quality().map(u8::from).unwrap_or(255);
+    let mapq = crate::quality::mapq(rec);
 
     // Total reference-consuming length (M/=/X/D/N): the read's last covered
     // position, where the `$` marker goes.
@@ -508,12 +589,18 @@ fn decode_active(rec: &RecordBuf, ar: &mut ActiveRead) -> std::result::Result<()
             _ => {}
         }
     }
+    if ref_len == 0 {
+        return Err(());
+    }
 
     ar.seq.clear();
     ar.seq.extend_from_slice(seq);
     ar.qual.clear();
     ar.qual.extend_from_slice(quals);
+    ar.qual.resize(seq.len(), crate::quality::MISSING);
     ar.runs.clear();
+    ar.run_at = 0;
+    ar.leading_ins = None;
 
     let ops = rec.cigar().as_ref();
     let mut read_idx = 0usize;
@@ -540,7 +627,9 @@ fn decode_active(rec: &RecordBuf, ar: &mut ActiveRead) -> std::result::Result<()
                 // A SEQ shorter than the CIGAR's M span truncates the run; the
                 // tail of the span is left uncovered, exactly like the
                 // per-base loop it replaces.
-                let actual = if read_idx < seq.len() {
+                let actual = if seq.is_empty() {
+                    len
+                } else if read_idx < seq.len() {
                     (seq.len() - read_idx).min(len)
                 } else {
                     0
@@ -554,14 +643,17 @@ fn decode_active(rec: &RecordBuf, ar: &mut ActiveRead) -> std::result::Result<()
                         end_del_len: None,
                     });
                 }
-                read_idx += actual;
-                ref_idx += actual;
+                read_idx += len;
+                ref_idx += len;
             }
             Kind::Insertion => {
                 // `+N<seq>` rides on the last emitted observation; a missing
                 // inserted base renders `N` like the per-base loop.
+                let insertion = inserted_bases(seq, quals, read_idx, len);
                 if let Some(last) = ar.runs.last_mut() {
-                    last.end_ins = Some(ins_arc(seq, read_idx, len));
+                    last.end_ins = Some(insertion);
+                } else if ref_idx == 0 {
+                    ar.leading_ins = Some(insertion);
                 }
                 read_idx += len;
             }
@@ -575,22 +667,20 @@ fn decode_active(rec: &RecordBuf, ar: &mut ActiveRead) -> std::result::Result<()
                 if let Some(last) = ar.runs.last_mut() {
                     last.end_del_len = Some(len);
                 }
-                let q = quals.get(read_idx).copied().unwrap_or(0);
                 ar.runs.push(Run {
                     start: ref_idx,
                     len,
-                    kind: RunKind::Del { qual: q },
+                    kind: RunKind::Del { base_off: read_idx },
                     end_ins: None,
                     end_del_len: None,
                 });
                 ref_idx += len;
             }
             Kind::Skip => {
-                let q = quals.get(read_idx).copied().unwrap_or(0);
                 ar.runs.push(Run {
                     start: ref_idx,
                     len,
-                    kind: RunKind::Skip { qual: q },
+                    kind: RunKind::Skip { base_off: read_idx },
                     end_ins: None,
                     end_del_len: None,
                 });
@@ -609,14 +699,19 @@ fn decode_active(rec: &RecordBuf, ar: &mut ActiveRead) -> std::result::Result<()
 }
 
 /// The inserted SEQ bases at `read_idx..read_idx+len`, `N` filler for bases
-/// past the end of SEQ — shared as an `Arc` so column materialization clones
-/// the handle, not the bytes.
-fn ins_arc(seq: &[u8], read_idx: usize, len: usize) -> Arc<[u8]> {
+/// past the end of SEQ. Retain the weakest QUAL for consensus callers.
+fn inserted_bases(seq: &[u8], quals: &[u8], read_idx: usize, len: usize) -> Insertion {
     let mut v = Vec::with_capacity(len);
+    let mut min_qual = crate::quality::MISSING;
     for k in 0..len {
         v.push(seq.get(read_idx + k).copied().unwrap_or(b'N'));
+        let qual = crate::quality::base(quals, read_idx + k);
+        min_qual = min_qual.min(qual);
     }
-    Arc::from(v)
+    Insertion {
+        bases: Arc::from(v),
+        min_qual,
+    }
 }
 
 #[cfg(test)]
@@ -830,6 +925,32 @@ mod tests {
             .set_sequence(Sequence::from(b"AG".to_vec()))
             .set_quality_scores(QualityScores::from(quals.to_vec()))
             .build()
+    }
+
+    #[test]
+    fn emits_leading_and_trailing_insertions_with_their_weakest_quality() {
+        let rec = RecordBuf::builder()
+            .set_name("insertions")
+            .set_flags(Flags::default())
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::try_from(10).unwrap())
+            .set_cigar(Cigar::from(vec![
+                Op::new(Kind::Insertion, 1),
+                Op::new(Kind::Insertion, 1),
+                Op::new(Kind::Match, 1),
+                Op::new(Kind::Insertion, 2),
+            ]))
+            .set_sequence(Sequence::from(b"GTAAC".to_vec()))
+            .set_quality_scores(QualityScores::from(vec![30, 20, 40, 10, 35]))
+            .build();
+        let columns = observed(&[rec], 15);
+        let (tid, pos, bases) = &columns[0];
+        assert_eq!((*tid, *pos, bases.len()), (0, 10, 1));
+        let base = &bases[0];
+        assert_eq!(base.leading_ins.as_deref(), Some(b"GT".as_slice()));
+        assert_eq!(base.leading_ins_min_qual, Some(20));
+        assert_eq!(base.ins.as_deref(), Some(b"AC".as_slice()));
+        assert_eq!(base.ins_min_qual, Some(10));
     }
 
     #[test]

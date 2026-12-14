@@ -1,21 +1,7 @@
-//! Region-restricted random access over an indexed coordinate-sorted BAM.
+//! Indexed BAM input over the BGZF chunks that may intersect requested spans.
 //!
-//! `mpileup -r` normally streams the whole file and filters positions through
-//! the region cursor. When a valid `.bai`/`.csi` exists, this source instead
-//! walks only the BGZF chunks of the contigs the regions name — the same
-//! chunks noodles' `bam::io::Reader::query` walks, but held under our
-//! ownership so a pileup sweep can pull one record at a time from the merge of
-//! several inputs. No record is ever buffered ahead of the pileup's sliding
-//! window, whether a contig is deep or not.
-//!
-//! The query is per contig, not per region interval: under `-a` the sweep's
-//! zero-fill bookkeeping depends on every record a contig holds (coverage the
-//! regions don't admit still positions heads and contig switches), so
-//! whole-interval chunk lists plus re-read deduplication could not reproduce
-//! the streaming sweep exactly. Contigs no region names are skipped entirely,
-//! which is the one unambiguous win — a `-r` run never decompresses the
-//! untargeted majority of the file, and the fetched record stream for the
-//! targeted contigs is exactly what streaming them yields.
+//! Chunks are sorted and merged across spans so overlapping requests never
+//! decode a record twice. The caller applies its own exact interval filter.
 
 use std::fs::File;
 use std::path::Path;
@@ -30,19 +16,11 @@ use noodles_csi::{
 use noodles_sam::Header;
 use noodles_sam::alignment::RecordBuf;
 
-use crate::depth::CursorMap;
 use crate::io::{InputFormat, RecordSource, detect_format};
 
 pub(crate) struct IndexedInput {
     reader: bam::io::Reader<bgzf::io::Reader<File>>,
-    index: Box<dyn BinningIndex>,
     header: Header,
-    /// `(local tid, whole-contig span)` for each contig `-r` names, in the
-    /// input's own @SQ order — the order a coordinate-sorted file is sorted in.
-    plan: Vec<(usize, Interval)>,
-    plan_at: usize,
-    /// Chunk queue of the contig currently being fetched; `chunk_end` is
-    /// `Some` while the reader stands inside a chunk.
     chunks: std::vec::IntoIter<Chunk>,
     chunk_end: Option<bgzf::VirtualPosition>,
     path: std::path::PathBuf,
@@ -71,58 +49,10 @@ impl IndexedInput {
         let chunks = csi::binning_index::merge_chunks(&chunks).into_iter();
         Ok(Some(Self {
             reader,
-            index,
             header,
-            plan: Vec::new(),
-            plan_at: 0,
             chunks,
             chunk_end: None,
             path: path.to_owned(),
-        }))
-    }
-
-    /// Open `path` as a random-access source restricted to the contigs
-    /// `regions` names, or `Ok(None)` when the input is not region-queryable
-    /// (no index, or not a BGZF BAM) — such inputs keep the streaming reader.
-    /// A present-but-unparsable index is an error: silently falling back to a
-    /// full scan would run the whole sweep believing records are missing.
-    ///
-    /// `regions` is the `-r` cursor map `mpileup` already parsed against the
-    /// union header; only its contig names drive eligibility here.
-    pub(crate) fn open(path: &Path, regions: &CursorMap) -> Result<Option<Self>> {
-        if path == Path::new("-") {
-            return Ok(None);
-        }
-        if detect_format(path).with_context(|| format!("detect format {}", path.display()))?
-            != InputFormat::Bam
-        {
-            return Ok(None);
-        }
-        let Some(index) = read_associated_index(path)? else {
-            return Ok(None);
-        };
-
-        let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-        let mut reader = bam::io::Reader::from(bgzf::io::Reader::new(file));
-        let header = reader.read_header().context("read BAM header")?;
-
-        let mut plan = Vec::new();
-        for (tid, (name, map)) in header.reference_sequences().iter().enumerate() {
-            if !regions.contains_key(&name.to_string()) {
-                continue;
-            }
-            plan.push((tid, interval(1, usize::from(map.length()) as u64)?));
-        }
-
-        Ok(Some(Self {
-            reader,
-            index,
-            header,
-            plan,
-            plan_at: 0,
-            chunks: std::vec::Vec::<Chunk>::new().into_iter(),
-            chunk_end: None,
-            path: path.to_path_buf(),
         }))
     }
 }
@@ -207,30 +137,7 @@ impl RecordSource for IndexedInput {
                 self.chunk_end = Some(chunk.end());
                 continue;
             }
-            // Next planned contig; `false` when every named contig is done.
-            if !self.advance()? {
-                return Ok(false);
-            }
+            return Ok(false);
         }
-    }
-}
-
-impl IndexedInput {
-    /// Query the index for the next planned contig's chunks. `false` when the
-    /// plan is exhausted.
-    fn advance(&mut self) -> Result<bool> {
-        while self.plan_at < self.plan.len() {
-            let (tid, iv) = &self.plan[self.plan_at];
-            self.plan_at += 1;
-            let chunks = self
-                .index
-                .query(*tid, *iv)
-                .with_context(|| format!("query index of {}", self.path.display()))?;
-            if !chunks.is_empty() {
-                self.chunks = chunks.into_iter();
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
 }

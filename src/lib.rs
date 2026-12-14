@@ -26,6 +26,7 @@ pub mod markdup;
 pub mod merge;
 pub mod mpileup;
 pub mod pileup;
+mod quality;
 pub mod quickcheck;
 pub(crate) mod reference;
 pub mod reheader;

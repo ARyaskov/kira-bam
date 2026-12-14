@@ -147,16 +147,6 @@ fn load_bed(path: &std::path::Path) -> Result<CursorMap> {
         .collect())
 }
 
-/// A position is reported only if it passes every restriction in force. `-b`
-/// and `-r` are independent filters, so both must admit it.
-fn pos_allowed(filters: &mut Filters<'_>, pos: u64) -> bool {
-    filters.bed.as_deref_mut().is_none_or(|c| c.contains(pos))
-        && filters
-            .region
-            .as_deref_mut()
-            .is_none_or(|c| c.contains(pos))
-}
-
 /// The `-b` and `-r` cursors for the contig currently being swept.
 #[derive(Default)]
 struct Filters<'a> {
@@ -165,6 +155,29 @@ struct Filters<'a> {
 }
 
 impl Filters<'_> {
+    // Return the next point admitted by both sets of disjoint intervals.
+    // Advancing one cursor may move us past the other cursor's interval.
+    fn next_allowed(&mut self, mut pos: usize, limit: usize) -> usize {
+        while pos < limit {
+            let before = pos;
+            for cursor in [self.bed.as_deref_mut(), self.region.as_deref_mut()]
+                .into_iter()
+                .flatten()
+            {
+                if !cursor.contains(pos as u64) {
+                    let Some(next) = cursor.ivs.get(cursor.at) else {
+                        return limit;
+                    };
+                    pos = usize::try_from(next.start).unwrap_or(limit).min(limit);
+                }
+            }
+            if before == pos {
+                break;
+            }
+        }
+        pos
+    }
+
     /// The narrowest `[start, end]` the restrictions allow on this contig, or
     /// `None` when nothing is restricted.
     fn span(&self) -> Option<(u64, u64)> {
@@ -180,6 +193,12 @@ impl Filters<'_> {
 }
 
 pub fn run(args: DepthArgs) -> Result<()> {
+    run_with_span_zeros(args, false)
+}
+
+/// Include zero-depth rows inside alignment spans, as samtools depth does
+/// for deletions, skipped regions and bases rejected by the quality filter.
+pub fn run_with_span_zeros(args: DepthArgs, span_zeros: bool) -> Result<()> {
     // samtools spells the two levels `-a` and `-aa`/`--aa`: the first fills in
     // the zero-coverage positions of contigs that have reads, the second also
     // emits contigs that have none.
@@ -234,9 +253,7 @@ pub fn run(args: DepthArgs) -> Result<()> {
         {
             continue;
         }
-        if let Some(mapq) = rec.mapping_quality()
-            && u8::from(mapq) < args.min_mapq
-        {
+        if crate::quality::mapq(&rec) < args.min_mapq {
             continue;
         }
         let tid = match rec.reference_sequence_id() {
@@ -268,7 +285,7 @@ pub fn run(args: DepthArgs) -> Result<()> {
         // [start,end] span did, over-reported depth across indels and inflated
         // intronic coverage to read-through levels.
         let intervals = covered_intervals(&rec, start, args.min_baseq);
-        if intervals.is_empty() {
+        if intervals.is_empty() && !all_positions && !span_zeros {
             continue;
         }
 
@@ -316,6 +333,12 @@ pub fn run(args: DepthArgs) -> Result<()> {
         let (ref_name, _) = ref_entry(&refs, tid);
         let mut filters = filters_for(ref_name, &mut bed, &mut regions);
         state.emit_until(start, ref_name, all_positions, &mut filters, &mut out)?;
+        if span_zeros {
+            // Input is sorted. The previous sweep has reached this read's
+            // start, so this extension cannot fill a gap between alignments.
+            let end = rec.alignment_end().map(usize::from).unwrap_or(start);
+            state.span_end = state.span_end.max(end);
+        }
         state.add_intervals(&intervals);
     }
 
@@ -377,10 +400,11 @@ fn emit_empty_refs(
         }
         let mut filters = filters_for(name, bed, regions);
         let (from, to) = filters.span().unwrap_or((1, *len as u64));
-        for pos in from..=to.min(*len as u64) {
-            if pos_allowed(&mut filters, pos) {
-                writeln!(out, "{name}\t{pos}\t0")?;
-            }
+        let limit = to.min(*len as u64) as usize + 1;
+        let mut pos = filters.next_allowed(from as usize, limit);
+        while pos < limit {
+            writeln!(out, "{name}\t{pos}\t0")?;
+            pos = filters.next_allowed(pos + 1, limit);
         }
     }
     Ok(())
@@ -433,8 +457,10 @@ fn covered_intervals(rec: &RecordBuf, start: usize, min_baseq: u8) -> Vec<(usize
         let cons_read = kind.consumes_read();
         if cons_ref && cons_read {
             for _ in 0..len {
-                let q = quals.get(read_idx).copied().unwrap_or(0);
-                if min_baseq == 0 || q >= min_baseq {
+                if min_baseq == 0
+                    || (read_idx < rec.sequence().as_ref().len()
+                        && crate::quality::base(quals, read_idx) >= min_baseq)
+                {
                     match cur {
                         Some((a, b)) if b + 1 == ref_pos => cur = Some((a, ref_pos)),
                         Some(iv) => {
@@ -479,6 +505,7 @@ struct SweepState {
     events: BinaryHeap<Reverse<(usize, i32)>>,
     /// Largest covered position seen, for draining without `-a`.
     max_end: usize,
+    span_end: usize,
 }
 
 impl SweepState {
@@ -518,9 +545,22 @@ impl SweepState {
             let p = self.current_pos;
             self.apply_events_up_to(p);
             let cov = self.cur_cov.max(0) as usize;
-            if (cov > 0 || all_positions) && pos_allowed(filters, p as u64) {
-                writeln!(out, "{ref_name}\t{p}\t{cov}")?;
+            if cov == 0 && !all_positions && p > self.span_end {
+                // All events at p have been consumed. A new read may still
+                // start at target, so never jump beyond it.
+                self.current_pos = self
+                    .events
+                    .peek()
+                    .map_or(target, |Reverse((next, _))| (*next).min(target));
+                continue;
             }
+            if filters.bed.is_some() || filters.region.is_some() {
+                self.current_pos = filters.next_allowed(p, target);
+                if self.current_pos != p {
+                    continue;
+                }
+            }
+            writeln!(out, "{ref_name}\t{p}\t{cov}")?;
             self.current_pos += 1;
         }
         Ok(())
@@ -543,7 +583,7 @@ impl SweepState {
                 .unwrap_or(ref_len);
             end + 1
         } else {
-            self.max_end + 1
+            self.max_end.max(self.span_end) + 1
         };
         self.emit_until(target, ref_name, all_positions, filters, out)
     }

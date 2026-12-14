@@ -3,6 +3,33 @@ use std::path::PathBuf;
 use clap::Parser;
 
 #[derive(Parser, Debug)]
+pub struct MpileupCliArgs {
+    #[command(flatten)]
+    args: MpileupArgs,
+
+    /// Disable BAQ and run the native pileup even when a FASTA is supplied.
+    #[arg(
+        short = 'B',
+        long = "no-BAQ",
+        visible_alias = "no-baq",
+        conflicts_with = "baq"
+    )]
+    no_baq: bool,
+
+    /// Include reads flagged as paired without the proper-pair flag.
+    #[arg(short = 'A', long = "count-orphans")]
+    count_orphans: bool,
+}
+
+impl MpileupCliArgs {
+    pub fn run(self) -> anyhow::Result<()> {
+        let mut args = self.args;
+        args.baq = args.reference.is_some() && !self.no_baq;
+        crate::mpileup::run_with_orphans(args, self.count_orphans)
+    }
+}
+
+#[derive(Parser, Debug)]
 pub struct MpileupArgs {
     /// Input BAM(s) (sorted).
     #[arg(value_name = "IN", required = true)]
@@ -16,7 +43,7 @@ pub struct MpileupArgs {
     #[arg(short = 'f', long = "fasta-ref")]
     pub reference: Option<PathBuf>,
 
-    /// Apply BAQ using samtools from PATH or KIRA_BAM_SAMTOOLS.
+    /// Apply BAQ using samtools from PATH or KIRA_BAM_SAMTOOLS (default with -f).
     #[arg(long, requires = "reference")]
     pub baq: bool,
 
@@ -36,7 +63,7 @@ pub struct MpileupArgs {
     #[arg(short = 'Q', long = "min-baseq", default_value_t = 13)]
     pub min_baseq: u8,
 
-    /// Maximum depth per position.
+    /// Seed the per-input depth limit for admitting reads (0 is unlimited).
     #[arg(short = 'd', long = "max-depth", default_value_t = 8000)]
     pub max_depth: u32,
 

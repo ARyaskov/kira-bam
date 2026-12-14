@@ -8,7 +8,7 @@ use crate::depth::resolve_region;
 use crate::io::BufferedOutput;
 use crate::io::{BamReader, RecordSource, indexed::IndexedInput};
 
-const ALL_COLUMNS: [&str; 9] = [
+const ALL_COLUMNS: [&str; 11] = [
     "rname",
     "startpos",
     "endpos",
@@ -18,7 +18,18 @@ const ALL_COLUMNS: [&str; 9] = [
     "meandepth",
     "meanbaseq",
     "meanmapq",
+    "missingbaseq",
+    "missingmapq",
 ];
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum QualityPolicy {
+    /// Use raw SAM/BAM values, including the 255 sentinel.
+    #[default]
+    Samtools,
+    /// Exclude missing values from means and show their counts.
+    Measured,
+}
 
 /// One bit per reference base, packed 64 to a word.
 ///
@@ -63,12 +74,17 @@ struct RefStats {
     covered: CoveredBits,
     sum_depth: u64,
     sum_baseq: u64,
-    sum_baseq_n: u64,
+    missing_baseq: u64,
+    absent_sequence: u64,
     sum_mapq: u64,
-    sum_mapq_n: u64,
+    missing_mapq: u64,
 }
 
 pub fn run(args: CoverageArgs) -> Result<()> {
+    run_with_policy(args, QualityPolicy::Samtools)
+}
+
+pub fn run_with_policy(args: CoverageArgs, policy: QualityPolicy) -> Result<()> {
     let reader = BamReader::open_with_reference(&args.input, args.reference.as_deref())
         .context("open input")?;
     let refs: Vec<_> = reader
@@ -134,9 +150,7 @@ pub fn run(args: CoverageArgs) -> Result<()> {
         if flags & 0x704 != 0 {
             continue;
         }
-        if let Some(mapq) = rec.mapping_quality()
-            && u8::from(mapq) < args.min_mapq
-        {
+        if crate::quality::mapq(&rec) < args.min_mapq {
             continue;
         }
         let tid = match rec.reference_sequence_id() {
@@ -165,14 +179,14 @@ pub fn run(args: CoverageArgs) -> Result<()> {
         }
     }
 
-    write_rows(&args, stats.iter().flatten())
+    write_rows(&args, stats.iter().flatten(), policy)
 }
 
 fn accumulate(st: &mut RefStats, rec: &RecordBuf, start: usize, min_baseq: u8) {
     st.numreads += 1;
-    let mapq = rec.mapping_quality().map(u8::from).unwrap_or(0) as u64;
-    st.sum_mapq += mapq;
-    st.sum_mapq_n += 1;
+    let mapq = crate::quality::mapq(rec);
+    st.sum_mapq += u64::from(mapq);
+    st.missing_mapq += u64::from(mapq == crate::quality::MISSING);
 
     // CIGAR-aware per-base accounting. Only M/=/X positions are covered, and
     // each read base's quality is matched to the reference position it
@@ -191,12 +205,21 @@ fn accumulate(st: &mut RefStats, rec: &RecordBuf, start: usize, min_baseq: u8) {
         let cons_read = kind.consumes_read();
         if cons_ref && cons_read {
             for pos in ref_pos.max(st.start)..=(ref_pos + len - 1).min(st.end) {
-                let q = quals.get(read_idx + pos - ref_pos).copied().unwrap_or(0);
+                let index = read_idx + pos - ref_pos;
+                if index >= rec.sequence().as_ref().len() {
+                    // With SEQ=* there is no QUAL byte, even a sentinel.
+                    // samtools counts the span but omits it from meanbaseq.
+                    st.covered.set(pos - st.start);
+                    st.sum_depth += 1;
+                    st.absent_sequence += 1;
+                    continue;
+                }
+                let q = crate::quality::base(quals, index);
                 if q >= min_baseq {
                     st.covered.set(pos - st.start);
                     st.sum_depth += 1;
                     st.sum_baseq += q as u64;
-                    st.sum_baseq_n += 1;
+                    st.missing_baseq += u64::from(q == crate::quality::MISSING);
                 }
             }
         }
@@ -209,8 +232,12 @@ fn accumulate(st: &mut RefStats, rec: &RecordBuf, start: usize, min_baseq: u8) {
     }
 }
 
-fn write_rows<'a>(args: &CoverageArgs, rows: impl Iterator<Item = &'a RefStats>) -> Result<()> {
-    let columns = parse_columns(args.columns.as_deref())?;
+fn write_rows<'a>(
+    args: &CoverageArgs,
+    rows: impl Iterator<Item = &'a RefStats>,
+    policy: QualityPolicy,
+) -> Result<()> {
+    let columns = parse_columns(args.columns.as_deref(), policy)?;
     let mut out = BufferedOutput::create(args.output.as_deref())?;
 
     if !args.no_header {
@@ -229,17 +256,22 @@ fn write_rows<'a>(args: &CoverageArgs, rows: impl Iterator<Item = &'a RefStats>)
         let length = (st.end - st.start + 1) as f64;
         let coverage_pct = 100.0 * covbases as f64 / length;
         let meandepth = st.sum_depth as f64 / length;
-        let meanbaseq = if st.sum_baseq_n > 0 {
-            st.sum_baseq as f64 / st.sum_baseq_n as f64
-        } else {
-            0.0
+        // Filtering always uses the same raw values. Reporting measured
+        // means must not change the set of reads or bases being summarized.
+        let mean = |sum: u64, count: u64, missing: u64| {
+            let (sum, count) = if policy == QualityPolicy::Measured {
+                if count == missing {
+                    return "NA".to_owned();
+                }
+                (
+                    sum - missing * u64::from(crate::quality::MISSING),
+                    count - missing,
+                )
+            } else {
+                (sum, count)
+            };
+            format!("{:.4}", sum as f64 / count.max(1) as f64)
         };
-        let meanmapq = if st.sum_mapq_n > 0 {
-            st.sum_mapq as f64 / st.sum_mapq_n as f64
-        } else {
-            0.0
-        };
-
         let cells: Vec<String> = columns
             .iter()
             .map(|c| match *c {
@@ -250,8 +282,14 @@ fn write_rows<'a>(args: &CoverageArgs, rows: impl Iterator<Item = &'a RefStats>)
                 "covbases" => covbases.to_string(),
                 "coverage" => format!("{coverage_pct:.4}"),
                 "meandepth" => format!("{meandepth:.4}"),
-                "meanbaseq" => format!("{meanbaseq:.4}"),
-                "meanmapq" => format!("{meanmapq:.4}"),
+                "meanbaseq" => mean(
+                    st.sum_baseq,
+                    st.sum_depth - st.absent_sequence,
+                    st.missing_baseq,
+                ),
+                "meanmapq" => mean(st.sum_mapq, st.numreads, st.missing_mapq),
+                "missingbaseq" => (st.missing_baseq + st.absent_sequence).to_string(),
+                "missingmapq" => st.missing_mapq.to_string(),
                 _ => String::new(),
             })
             .collect();
@@ -260,8 +298,9 @@ fn write_rows<'a>(args: &CoverageArgs, rows: impl Iterator<Item = &'a RefStats>)
     out.finish()
 }
 
-fn parse_columns(spec: Option<&str>) -> Result<Vec<&'static str>> {
+fn parse_columns(spec: Option<&str>, policy: QualityPolicy) -> Result<Vec<&'static str>> {
     match spec {
+        None if policy == QualityPolicy::Samtools => Ok(ALL_COLUMNS[..9].to_vec()),
         None => Ok(ALL_COLUMNS.to_vec()),
         Some(s) => {
             let mut out: Vec<&'static str> = Vec::new();

@@ -4,7 +4,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 
 use crate::cli::MpileupArgs;
-use crate::depth::{CursorMap, parse_regions};
+use crate::depth::resolve_region;
 use crate::faidx::RefCache;
 use crate::io::BufferedOutput;
 use crate::io::{BamReader, RecordSource, indexed::IndexedInput};
@@ -15,8 +15,12 @@ use crate::sort::SortKind;
 use noodles_sam::Header;
 
 pub fn run(args: MpileupArgs) -> Result<()> {
+    run_with_orphans(args, false)
+}
+
+pub fn run_with_orphans(args: MpileupArgs, count_orphans: bool) -> Result<()> {
     if args.baq {
-        return run_with_baq(&args);
+        return run_with_baq(&args, count_orphans);
     }
     let inputs = &args.inputs;
     let readers = inputs
@@ -82,33 +86,43 @@ pub fn run(args: MpileupArgs) -> Result<()> {
     // `-r` restricts every row — covered or zero-filled — exactly as `depth -r`
     // does (same parser: overlaps merged, 1-based inclusive bounds). A contig
     // no region names stays silent, even under `-a`.
-    let mut regions = if args.regions.is_empty() {
-        None
-    } else {
-        Some(parse_regions(&args.regions, &ref_lens)?)
-    };
+    let regions = parse_regions(&args.regions, &ref_lens)?;
 
     let mut out = BufferedOutput::create(args.output.as_deref())?;
 
     let all = args.all_positions;
     let n = readers.len();
-    // Eligible inputs are read through index random access: only the contigs
-    // some region names — and every record of those contigs — reach the
-    // sweep. Everything else (no index, SAM/CRAM, or no regions at all) keeps
-    // the streaming reader. A present-but-unparsable index aborts here
-    // instead of quietly scanning the file with unknown rows.
     let mut iters: Vec<PileupIter> = Vec::with_capacity(n);
     for (i, r) in readers.into_iter().enumerate() {
         let source: Box<dyn RecordSource> = match &regions {
-            Some(regions) => match IndexedInput::open(&inputs[i], regions)? {
-                Some(idx) => Box::new(idx),
-                None => Box::new(r),
-            },
+            Some(regions) => {
+                let local: Vec<_> = tid_maps[i]
+                    .iter()
+                    .map(|id| regions[id.unwrap()].clone())
+                    .collect();
+                let spans = local
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(tid, spans)| {
+                        spans.iter().map(move |&(start, end)| (tid, start, end))
+                    })
+                    .collect::<Vec<_>>();
+                let reader: Box<dyn RecordSource> =
+                    match IndexedInput::open_spans(&inputs[i], &spans)? {
+                        Some(idx) => Box::new(idx),
+                        None => Box::new(r),
+                    };
+                Box::new(RegionalInput {
+                    reader,
+                    regions: local,
+                })
+            }
             None => Box::new(r),
         };
         iters.push(
             PileupIter::new(source, args.min_mapq, args.min_baseq)
-                .with_overlap_adjustment(!args.disable_overlap_removal),
+                .with_overlap_adjustment(!args.disable_overlap_removal)
+                .with_mpileup_filters(count_orphans, args.max_depth),
         );
     }
     // Column buffer per input, reused across positions.
@@ -125,56 +139,43 @@ pub fn run(args: MpileupArgs) -> Result<()> {
     }
 
     // One column buffer for the whole scan (per-sample triplets share
-    // `ref_lens[cur_tid]`), the sweep reference, whether it can emit anything
-    // at all, and the `-a` bookkeeping fields.
+    // `ref_lens[cur_tid]`), the sweep reference, and the `-a` bookkeeping.
     let mut cur_tid: Option<usize> = None;
-    let mut cur_open = false;
-    let mut upto = 0u64;
-    let mut span_end = 0u64;
+    let mut upto = 0;
 
     while let Some((mtid, mpos)) = heads.iter().filter_map(|h| h.as_ref()).min().copied() {
         if cur_tid != Some(mtid) {
             // The previous reference still owes trailing zero rows under `-a`.
-            if all && cur_open {
-                let name = ref_lens[cur_tid.unwrap()].0.as_str();
+            if all && let Some(old_tid) = cur_tid {
+                let (name, len) = &ref_lens[old_tid];
                 zero_fill(
                     &mut out,
                     &mut refs,
-                    &mut regions,
+                    ref_regions(&regions, old_tid),
                     name,
-                    upto + 1,
-                    span_end,
+                    (upto + 1, *len),
                     n,
                 )?;
             }
             cur_tid = Some(mtid);
-            let (name, len) = &ref_lens[mtid];
-            let Some((start, end)) = fill_span(&regions, name, *len) else {
-                // No region names this reference: it stays silent, even
-                // under `-a`.
-                cur_open = false;
-                continue;
-            };
-            cur_open = true;
-            upto = start.saturating_sub(1);
-            span_end = end;
+            upto = 0;
         }
         let name = ref_lens[mtid].0.as_str();
         let key = (mtid, mpos);
 
-        if all && cur_open {
+        let windows = ref_regions(&regions, mtid);
+        if all {
             // Zero-coverage positions between the last row and this column.
             zero_fill(
                 &mut out,
                 &mut refs,
-                &mut regions,
+                windows,
                 name,
-                upto + 1,
-                (mpos as u64).saturating_sub(1),
+                (upto + 1, mpos.saturating_sub(1)),
                 n,
             )?;
         }
-        if cur_open && region_allows(&mut regions, name, mpos as u64) {
+        if windows.is_none_or(|ranges| overlaps(ranges, mpos, mpos)) {
             // `None` when no reference is loaded: without one samtools never
             // prints `.` — the actual base letters, lowercased on the reverse
             // strand, are the match notation there. The full cached contig
@@ -195,14 +196,14 @@ pub fn run(args: MpileupArgs) -> Result<()> {
             // inputs elsewhere are zero triplets, never re-ordered or merged.
             for (col, head) in cols.iter().zip(heads.iter()) {
                 if *head == Some(key) {
-                    write_sample(&mut out, ref_seq, mpos, col, args.max_depth as usize)?;
+                    write_sample(&mut out, ref_seq, mpos, col)?;
                 } else {
                     write!(out, "\t0\t*\t*")?;
                 }
             }
             writeln!(out)?;
         }
-        upto = mpos as u64;
+        upto = mpos;
 
         // Advance every input standing on this position — whether or not the
         // row was emitted — or the sweep stalls on that input.
@@ -218,22 +219,21 @@ pub fn run(args: MpileupArgs) -> Result<()> {
         }
     }
 
-    if all && cur_open {
-        let name = ref_lens[cur_tid.unwrap()].0.as_str();
+    if all && let Some(tid) = cur_tid {
+        let (name, len) = &ref_lens[tid];
         zero_fill(
             &mut out,
             &mut refs,
-            &mut regions,
+            ref_regions(&regions, tid),
             name,
-            upto + 1,
-            span_end,
+            (upto + 1, *len),
             n,
         )?;
     }
     out.finish()
 }
 
-fn run_with_baq(args: &MpileupArgs) -> Result<()> {
+fn run_with_baq(args: &MpileupArgs, count_orphans: bool) -> Result<()> {
     use std::io::{copy, stdin};
     use std::process::{Command, Stdio};
 
@@ -290,60 +290,98 @@ fn run_with_baq(args: &MpileupArgs) -> Result<()> {
     dictionary.validate_fasta_path(reference, "mpileup")?;
 
     let program = std::env::var_os("KIRA_BAM_SAMTOOLS").unwrap_or_else(|| "samtools".into());
-    let mut command = Command::new(program);
-    command
-        .arg("mpileup")
-        .arg("-f")
-        .arg(reference)
-        .arg("-q")
-        .arg(args.min_mapq.to_string())
-        .arg("-Q")
-        .arg(args.min_baseq.to_string())
-        .arg("-d")
-        .arg(args.max_depth.to_string());
-    if args.all_positions {
-        command.arg("-a");
-    }
-    if args.disable_overlap_removal {
-        command.arg("-x");
-    }
-    let mut regions_file = None;
-    if !args.regions.is_empty() {
-        let mut bed = tempfile::NamedTempFile::new()?;
+    let mut output = BufferedOutput::create(args.output.as_deref())?;
+    let mut run = |region: Option<&str>, bed: Option<&Path>| -> Result<()> {
+        let mut command = Command::new(&program);
+        command
+            .arg("mpileup")
+            .arg("-f")
+            .arg(reference)
+            .arg("-q")
+            .arg(args.min_mapq.to_string())
+            .arg("-Q")
+            .arg(args.min_baseq.to_string())
+            .arg("-d")
+            .arg(args.max_depth.to_string());
+        if args.all_positions {
+            command.arg("-a");
+        }
+        if args.disable_overlap_removal {
+            command.arg("-x");
+        }
+        if count_orphans {
+            command.arg("-A");
+        }
+
+        if let Some(region) = region {
+            command.arg("-r").arg(region);
+        }
+        if let Some(bed) = bed {
+            command.arg("-l").arg(bed);
+        }
+        let mut child = command
+            .arg("--")
+            .args(&inputs)
+            .stdout(Stdio::piped())
+            .spawn()
+            .context("start samtools for BAQ (set KIRA_BAM_SAMTOOLS or pass -B to disable BAQ)")?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .context("samtools stdout is unavailable")?;
+        let copy = std::io::copy(&mut stdout, &mut output);
+        if copy.is_err() {
+            let _ = child.kill();
+        }
+        let status = child.wait().context("wait for samtools mpileup")?;
+        copy.context("copy samtools output")?;
+        anyhow::ensure!(status.success(), "samtools mpileup failed with {status}");
+        Ok(())
+    };
+    if args.regions.is_empty() {
+        run(None, None)?;
+    } else {
         let refs: Vec<_> = first
             .reference_sequences()
             .iter()
             .map(|(name, sq)| (name.to_string(), usize::from(sq.length())))
             .collect();
-        for spec in &args.regions {
-            let (tid, start, end) = crate::depth::resolve_region(spec, &refs)?;
-            writeln!(bed, "{}\t{}\t{end}", refs[tid].0, start - 1)?;
+        let regions = parse_regions(&args.regions, &refs)?.context("missing mpileup regions")?;
+        if inputs.iter().all(|path| has_index_sidecar(path)) {
+            // mpileup accepts a single -r. Merge overlapping and adjacent
+            // requests first, then concatenate disjoint slices in @SQ order.
+            for ((name, _), spans) in refs.iter().zip(regions) {
+                for (start, end) in spans {
+                    run(Some(&format!("{name}:{start}-{end}")), None)?;
+                }
+            }
+        } else {
+            let mut bed = tempfile::NamedTempFile::new()?;
+            for ((name, _), spans) in refs.iter().zip(regions) {
+                for (start, end) in spans {
+                    writeln!(bed, "{name}\t{}\t{end}", start - 1)?;
+                }
+            }
+            bed.flush()?;
+            run(None, Some(bed.path()))?;
         }
-        bed.flush()?;
-        command.arg("-l").arg(bed.path());
-        regions_file = Some(bed);
     }
-    let mut output = BufferedOutput::create(args.output.as_deref())?;
-    let mut child = command
-        .arg("--")
-        .args(&inputs)
-        .stdout(Stdio::piped())
-        .spawn()
-        .context("start samtools mpileup for BAQ")?;
-    let mut stdout = child
-        .stdout
-        .take()
-        .context("samtools stdout is unavailable")?;
-    let copy = std::io::copy(&mut stdout, &mut output);
-    if copy.is_err() {
-        let _ = child.kill();
-    }
-    let status = child.wait().context("wait for samtools mpileup")?;
-    copy.context("copy samtools output")?;
-    anyhow::ensure!(status.success(), "samtools mpileup failed with {status}");
-    drop(regions_file);
     drop(staged_input);
     output.finish()
+}
+
+fn has_index_sidecar(path: &Path) -> bool {
+    let candidates: &[&str] = match crate::io::detect_format(path) {
+        Ok(crate::io::InputFormat::Bam) => &["bai", "csi"],
+        Ok(crate::io::InputFormat::Cram) => &["crai"],
+        _ => return false,
+    };
+    candidates.iter().any(|&extension| {
+        let mut associated = path.as_os_str().to_owned();
+        associated.push(".");
+        associated.push(extension);
+        Path::new(&associated).is_file() || path.with_extension(extension).is_file()
+    })
 }
 
 /// The next column of one input, with its local tid translated into the union
@@ -376,23 +414,14 @@ fn next_col(
 /// `-f` the deletion markup carries the real deleted reference bases
 /// (`N` filler without one); lowercase on the reverse strand throughout.
 /// Marker and indel bytes take no observation slots: the depth count is the
-/// column's observation count. `max_depth` caps the column; 0 removes the cap
-/// (`samtools mpileup -d 0`), 8000 by default otherwise.
+/// column's observation count. The depth limit is applied when reads enter
+/// the sweep, before filtering observations by quality.
 fn write_sample(
     out: &mut dyn Write,
     ref_seq: Option<&[u8]>,
     pos: usize,
     col: &[PileupObs],
-    max_depth: usize,
 ) -> Result<()> {
-    let col = if max_depth == 0 {
-        col
-    } else {
-        &col[..col.len().min(max_depth)]
-    };
-    // shortcut: cap truncation keeps the first max_depth observations in
-    // record order; htslib's overflow-drop order is unverified, revisit with
-    // a deeper differential fixture.
     if col.is_empty() {
         // Reads cover the position but every observation failed `-Q` (or the
         // column is otherwise empty): samtools' `0 * *` sentinel row.
@@ -481,23 +510,70 @@ fn write_sample(
     Ok(())
 }
 
-/// With `-a`, the `[start, end]` span a reference can produce rows in: the
-/// whole 1-based reference, or the `-r` span (already clamped and merged by
-/// `parse_regions`). `None` when no region names the reference — nothing may
-/// come from it.
-fn fill_span(regions: &Option<CursorMap>, name: &str, len: usize) -> Option<(u64, u64)> {
-    match regions {
-        None => Some((1, len as u64)),
-        Some(m) => m.get(name).and_then(|c| c.span()),
+type Span = (usize, usize);
+type Regions = Vec<Vec<Span>>;
+
+fn parse_regions(specs: &[String], references: &[(String, usize)]) -> Result<Option<Regions>> {
+    if specs.is_empty() {
+        return Ok(None);
     }
+    let mut by_ref: Regions = vec![Vec::new(); references.len()];
+    for spec in specs {
+        let (tid, start, end) = resolve_region(spec, references)?;
+        by_ref[tid].push((start, end));
+    }
+    for spans in &mut by_ref {
+        spans.sort_unstable();
+        let mut merged = 0;
+        for i in 0..spans.len() {
+            let (start, end) = spans[i];
+            if merged > 0 && start <= spans[merged - 1].1.saturating_add(1) {
+                spans[merged - 1].1 = spans[merged - 1].1.max(end);
+            } else {
+                spans[merged] = (start, end);
+                merged += 1;
+            }
+        }
+        spans.truncate(merged);
+    }
+    Ok(Some(by_ref))
 }
 
-/// Does `pos` pass the `-r` filter? Positions within one reference must come
-/// non-decreasing (`BedCursor` sweeps its cursor forward only).
-fn region_allows(regions: &mut Option<CursorMap>, name: &str, pos: u64) -> bool {
-    regions
-        .as_mut()
-        .is_none_or(|m| m.get_mut(name).is_none_or(|c| c.contains(pos)))
+fn ref_regions(regions: &Option<Regions>, tid: usize) -> Option<&[Span]> {
+    regions.as_ref().map(|spans| spans[tid].as_slice())
+}
+
+fn overlaps(spans: &[Span], start: usize, end: usize) -> bool {
+    spans
+        .get(spans.partition_point(|&(_, stop)| stop < start))
+        .is_some_and(|&(begin, _)| begin <= end)
+}
+
+/// Index chunks can enclose records outside the query. Filter both indexed
+/// and streamed reads before admitting them so depth limits and paired overlap
+/// adjustment see the same input on either path.
+struct RegionalInput {
+    reader: Box<dyn RecordSource>,
+    regions: Regions,
+}
+
+impl RecordSource for RegionalInput {
+    fn read_record_buf(&mut self, out: &mut noodles_sam::alignment::RecordBuf) -> Result<bool> {
+        while self.reader.read_record_buf(out)? {
+            if let Some((tid, start)) = out.reference_sequence_id().zip(out.alignment_start()) {
+                let start = usize::from(start);
+                let end = out.alignment_end().map(usize::from).unwrap_or(start);
+                if self
+                    .regions
+                    .get(tid)
+                    .is_some_and(|spans| overlaps(spans, start, end))
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
 }
 
 /// Emit zero-depth mpileup rows for `from..=to`, keeping only admissible
@@ -506,29 +582,38 @@ fn region_allows(regions: &mut Option<CursorMap>, name: &str, pos: u64) -> bool 
 fn zero_fill(
     out: &mut dyn Write,
     refs: &mut Option<RefCache>,
-    regions: &mut Option<CursorMap>,
+    regions: Option<&[Span]>,
     name: &str,
-    from: u64,
-    to: u64,
+    (from, to): Span,
     n: usize,
 ) -> Result<()> {
-    for pos in from..=to {
-        if !region_allows(regions, name, pos) {
-            continue;
+    let whole = [(from, to)];
+    let spans = regions.unwrap_or(&whole);
+    let initial = spans.partition_point(|&(_, stop)| stop < from);
+    for &(start, end) in spans[initial..]
+        .iter()
+        .take_while(|&&(start, _)| start <= to)
+    {
+        let start = start.max(from);
+        let end = end.min(to);
+        if start > end {
+            break;
         }
-        let ref_base = match refs {
-            Some(cache) => cache
-                .sequence(name)?
-                .and_then(|s| s.get(pos as usize - 1))
-                .copied()
-                .unwrap_or(b'N'),
-            None => b'N',
+        let seq = match refs {
+            Some(cache) => cache.sequence(name)?,
+            None => None,
         };
-        write!(out, "{name}\t{pos}\t{}", ref_base as char)?;
-        for _ in 0..n {
-            write!(out, "\t0\t*\t*")?;
+        for pos in start..=end {
+            let ref_base = seq
+                .and_then(|seq| seq.get(pos - 1))
+                .copied()
+                .unwrap_or(b'N');
+            write!(out, "{name}\t{pos}\t{}", ref_base as char)?;
+            for _ in 0..n {
+                write!(out, "\t0\t*\t*")?;
+            }
+            writeln!(out)?;
         }
-        writeln!(out)?;
     }
     Ok(())
 }

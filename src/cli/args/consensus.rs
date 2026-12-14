@@ -26,7 +26,7 @@ pub struct ConsensusArgs {
     #[arg(short = 'd', long = "min-depth", default_value_t = 1)]
     pub min_depth: u32,
 
-    /// Threshold fraction for majority call (0.5–1.0). Below this → N.
+    /// Required fraction of support for a call (0.5 to 1.0).
     #[arg(long = "call-fraction", default_value_t = 0.5)]
     pub call_fraction: f32,
 
@@ -34,7 +34,7 @@ pub struct ConsensusArgs {
     #[arg(long = "line-width", default_value_t = 60)]
     pub line_width: usize,
 
-    /// Reference FASTA, required to decode CRAM input (`.fai` must exist alongside).
+    /// Reference FASTA for CRAM decoding and explicit = bases in SEQ.
     #[arg(short = 'T', long = "reference")]
     pub reference: Option<PathBuf>,
 }

@@ -10,6 +10,7 @@ use noodles_csi::binning_index::index::reference_sequence::index::{BinnedIndex, 
 use noodles_sam::alignment::Record as _;
 
 use crate::cli::IndexArgs;
+use crate::cli::args::index::{AUTO_DEPTH, MAX_DEPTH};
 use crate::io::{BufferedOutput, default_index_path, ensure_distinct_output};
 
 pub fn run(args: IndexArgs) -> Result<()> {
@@ -21,29 +22,48 @@ pub fn run(args: IndexArgs) -> Result<()> {
     if out != std::path::Path::new("-") {
         ensure_distinct_output(&args.input, &out)?;
     }
-    if csi_format {
-        build_csi(&args, &out)
-    } else {
-        build_bai(&args, &out)
+    let file = File::open(&args.input).with_context(|| format!("open {}", args.input.display()))?;
+    let mut reader = bam::io::Reader::new(file);
+    let header = reader.read_header().context("read header")?;
+    check_sort_order_header(&header)?;
+    let n_refs = header.reference_sequences().len();
+    if !csi_format {
+        let mut indexer: Indexer<LinearIndex> = Indexer::default();
+        index_records(&args, &mut reader, &header, &mut indexer)?;
+        let index = indexer.build(n_refs);
+        let mut writer = bam::bai::io::Writer::new(BufferedOutput::create(Some(&out))?);
+        writer.write_index(&index).context("write BAI")?;
+        return writer.into_inner().finish();
     }
-}
 
-fn build_bai(args: &IndexArgs, out: &std::path::Path) -> Result<()> {
-    let mut indexer: Indexer<LinearIndex> = Indexer::default();
-    let n_refs = index_records(args, &mut indexer)?;
-    let index = indexer.build(n_refs);
-    let mut writer = bam::bai::io::Writer::new(BufferedOutput::create(Some(out))?);
-    writer.write_index(&index).context("write BAI")?;
-    writer.into_inner().finish()
-}
-
-fn build_csi(args: &IndexArgs, out: &std::path::Path) -> Result<()> {
+    let longest = header
+        .reference_sequences()
+        .values()
+        .map(|sq| usize::from(sq.length()))
+        .max()
+        .unwrap_or(1);
+    // Positions are 1-based and the upper limit is inclusive.
+    let bits = usize::BITS - (longest - 1).leading_zeros();
+    let needed = bits.saturating_sub(u32::from(args.min_shift)).div_ceil(3);
+    let depth = if args.depth == AUTO_DEPTH {
+        needed as u8
+    } else {
+        args.depth
+    };
+    anyhow::ensure!(
+        depth <= MAX_DEPTH,
+        "CSI depth {depth} exceeds {MAX_DEPTH} for LN={longest}, increase --min-shift"
+    );
+    anyhow::ensure!(
+        u32::from(depth) >= needed,
+        "CSI depth {depth} is too small for LN={longest}, use --depth auto or at least {needed}"
+    );
     let mut indexer: Indexer<BinnedIndex> =
-        Indexer::new(args.min_shift, args.depth).context("invalid CSI min shift or depth")?;
-    let n_refs = index_records(args, &mut indexer)?;
+        Indexer::new(args.min_shift, depth).context("invalid CSI min shift or depth")?;
+    index_records(&args, &mut reader, &header, &mut indexer)?;
     let index = indexer.build(n_refs);
 
-    let mut writer = csi::io::Writer::new(BufferedOutput::create(Some(out))?);
+    let mut writer = csi::io::Writer::new(BufferedOutput::create(Some(&out))?);
     writer.write_index(&index).context("write CSI")?;
     writer
         .into_inner()
@@ -52,21 +72,21 @@ fn build_csi(args: &IndexArgs, out: &std::path::Path) -> Result<()> {
         .finish()
 }
 
-/// Feed every record to `indexer`, returning the header's reference count.
+/// Feed every record to the indexer after the header has been validated.
 ///
 /// Both the header's declared sort order *and* the actual record order are
 /// checked. The header alone is not enough: a BAM can carry `SO:coordinate`
 /// and still have positions out of order within a contig, and the index built
 /// from it is wrong in a way nothing reports — queries silently miss reads.
-fn index_records<I>(args: &IndexArgs, indexer: &mut Indexer<I>) -> Result<usize>
+fn index_records<I>(
+    args: &IndexArgs,
+    reader: &mut bam::io::Reader<noodles_bgzf::io::Reader<File>>,
+    header: &noodles_sam::Header,
+    indexer: &mut Indexer<I>,
+) -> Result<()>
 where
     Indexer<I>: RecordSink,
 {
-    let file = File::open(&args.input).with_context(|| format!("open {}", args.input.display()))?;
-    let mut reader = bam::io::Reader::new(file);
-    let header = reader.read_header().context("read header")?;
-    check_sort_order_header(&header)?;
-
     let mut record = bam::Record::default();
     let mut start_position = reader.get_ref().virtual_position();
     let mut last: Option<(usize, usize)> = None;
@@ -103,7 +123,7 @@ where
         indexer.add(alignment_ctx, chunk)?;
         start_position = end_position;
     }
-    Ok(header.reference_sequences().len())
+    Ok(())
 }
 
 /// `Indexer` is generic over its index kind but `add_record` is defined per

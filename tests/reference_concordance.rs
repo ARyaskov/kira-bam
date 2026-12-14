@@ -116,7 +116,7 @@ fn combined_inputs_accept_case_insensitive_m5_and_warn_when_it_is_missing() {
     }
     let pileup = checked(
         cli()
-            .args(["mpileup", "-f"])
+            .args(["mpileup", "-B", "-f"])
             .arg(&fasta)
             .args([&first, &same]),
     );
@@ -141,7 +141,10 @@ fn reference_consumers_reject_missing_sequences_wrong_lengths_and_wrong_bases() 
         let fasta = dir.path().join(format!("{name}.fa"));
         std::fs::write(&fasta, sequence).unwrap();
         rejected(cli().arg("calmd").args([&input, &fasta]), error);
-        rejected(cli().args(["mpileup", "-f"]).args([&fasta, &input]), error);
+        rejected(
+            cli().args(["mpileup", "-B", "-f"]).args([&fasta, &input]),
+            error,
+        );
         rejected(
             cli()
                 .args(["mpileup", "--baq", "-f"])

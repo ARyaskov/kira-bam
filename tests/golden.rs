@@ -749,7 +749,7 @@ fn mpileup_multi_input_columns_match_samtools() {
     run_ok(
         "kira mpileup",
         Command::new(kira_bam())
-            .args(["mpileup", "-f"])
+            .args(["mpileup", "-B", "-f"])
             .arg(&refp)
             .args(["-o"])
             .arg(&k_out)

@@ -1,0 +1,101 @@
+use std::path::Path;
+use std::process::{Command, Output};
+
+const HEADER: &str = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:20\n";
+
+fn cli() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_kira-bam"))
+}
+
+fn checked(command: &mut Command) -> Output {
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{command:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
+
+fn pileup(path: &Path, args: &[&str]) -> Vec<u8> {
+    let actual = checked(cli().arg("mpileup").args(args).arg(path)).stdout;
+    if let Some(samtools) = std::env::var_os("KIRA_BAM_SAMTOOLS") {
+        let oracle = checked(Command::new(samtools).arg("mpileup").args(args).arg(path)).stdout;
+        assert_eq!(actual, oracle, "samtools differed for {args:?}");
+    }
+    actual
+}
+
+#[test]
+fn native_depth_admission_precedes_quality_and_can_exceed_the_limit_at_later_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let sam = dir.path().join("depth.sam");
+    std::fs::write(
+        &sam,
+        format!(
+            "{HEADER}{}",
+            concat!(
+                "a\t0\tchr1\t2\t60\t3M\t*\t0\t0\tAAA\t!!!\n",
+                "b\t0\tchr1\t2\t60\t2M\t*\t0\t0\tGG\tII\n",
+                "c\t0\tchr1\t3\t60\t4M\t*\t0\t0\tCCCC\tIIII\n",
+                "d\t0\tchr1\t3\t60\t4M\t*\t0\t0\tTTTT\tIIII\n",
+                "e\t0\tchr1\t5\t60\t2M\t*\t0\t0\tCC\tII\n",
+            )
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        pileup(&sam, &["-B", "-d", "1"]),
+        concat!(
+            "chr1\t2\tN\t0\t*\t*\n",
+            "chr1\t3\tN\t1\t^]C\tI\n",
+            "chr1\t4\tN\t1\tC\tI\n",
+            "chr1\t5\tN\t2\tC^]C\tII\n",
+            "chr1\t6\tN\t2\tC$C$\tII\n",
+        )
+        .as_bytes()
+    );
+    let uncapped = pileup(&sam, &["-B", "-d", "0"]);
+    assert!(uncapped.starts_with(b"chr1\t2\tN\t1\t^]G\tI\n"));
+}
+
+#[test]
+fn orphan_filter_is_enabled_by_default_and_can_be_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let sam = dir.path().join("orphan.sam");
+    std::fs::write(
+        &sam,
+        format!(
+            "{HEADER}normal\t0\tchr1\t2\t60\t1M\t*\t0\t0\tA\tI\norphan\t73\tchr1\t3\t60\t1M\t*\t0\t0\tC\tI\n"
+        ),
+    )
+    .unwrap();
+    assert_eq!(pileup(&sam, &[]), b"chr1\t2\tN\t1\t^]A$\tI\n");
+    assert_eq!(
+        pileup(&sam, &["-A"]),
+        b"chr1\t2\tN\t1\t^]A$\tI\nchr1\t3\tN\t1\t^]C$\tI\n"
+    );
+}
+
+#[test]
+fn a_regional_query_uses_spanning_reads_and_zero_fills_only_participating_references() {
+    let dir = tempfile::tempdir().unwrap();
+    let sam = dir.path().join("span.sam");
+    let bam = dir.path().join("span.bam");
+    std::fs::write(
+        &sam,
+        format!("{HEADER}span\t0\tchr1\t2\t60\t5M\t*\t0\t0\tACGTA\tIIIII\n"),
+    )
+    .unwrap();
+    checked(cli().args(["view", "-b", "-o"]).arg(&bam).arg(&sam));
+    checked(cli().arg("index").arg(&bam));
+    let options = ["-B", "-a", "-r", "chr1:5-8"];
+    let indexed = pileup(&bam, &options);
+    let streamed = checked(cli().arg("mpileup").args(options).arg(&sam)).stdout;
+    assert_eq!(streamed, indexed);
+    assert_eq!(
+        indexed,
+        b"chr1\t5\tN\t1\tT\tI\nchr1\t6\tN\t1\tA$\tI\nchr1\t7\tN\t0\t*\t*\nchr1\t8\tN\t0\t*\t*\n"
+    );
+    assert!(pileup(&bam, &["-B", "-a", "-r", "chr1:11-15"]).is_empty());
+}

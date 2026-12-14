@@ -1,17 +1,58 @@
 use std::io::Write;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 
 use crate::cli::ConsensusArgs;
 use crate::io::BamReader;
 use crate::io::BufferedOutput;
 use crate::pileup::{ObsKind, PileupIter, PileupObs};
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, clap::ValueEnum)]
+pub enum Mode {
+    /// One vote per observation, with ties called N.
+    #[default]
+    Majority,
+    /// Encode supported mixtures of canonical bases as IUPAC symbols.
+    Iupac,
+    /// Weight each vote by the probability that its base is correct.
+    QualityWeighted,
+    /// Preserve reference positions and mask supported deletions with N.
+    ReferenceProjected,
+}
+
 pub fn run(args: ConsensusArgs) -> Result<()> {
+    run_with_mode(args, Mode::Majority, false)
+}
+
+pub fn run_with_mode(args: ConsensusArgs, mode: Mode, indels: bool) -> Result<()> {
+    ensure!(
+        (0.5..=1.0).contains(&args.call_fraction),
+        "--call-fraction must be between 0.5 and 1"
+    );
+    ensure!(
+        !indels || mode != Mode::ReferenceProjected,
+        "--indels cannot preserve reference coordinates in reference-projected mode"
+    );
+
     let reader = BamReader::open_with_reference(&args.input, args.reference.as_deref())
         .context("open input")?;
     let header = reader.header().clone();
 
+    let mut plain = None;
+    let mut compressed = None;
+    if let Some(path) = &args.reference {
+        let dict = crate::reference::ReferenceDictionary::from_headers([&header])?;
+        if matches!(
+            path.extension().and_then(|s| s.to_str()),
+            Some("gz" | "bgz")
+        ) {
+            dict.validate_fasta_path(path, "consensus")?;
+        } else {
+            let mut cache = crate::faidx::RefCache::open(path)?;
+            dict.validate_fasta(&mut cache, "consensus")?;
+            plain = Some(cache);
+        }
+    }
     let mut out = BufferedOutput::create(args.output.as_deref())?;
 
     let mut pileup = PileupIter::new(reader, args.min_mapq, args.min_baseq);
@@ -32,8 +73,31 @@ pub fn run(args: ConsensusArgs) -> Result<()> {
     let mut line_pos: usize = 0;
 
     let mut col: Vec<PileupObs> = Vec::new();
+    let mut previous = Vec::new();
+    let emit_insertion = |left: &[PileupObs],
+                          right: &[PileupObs],
+                          out: &mut BufferedOutput,
+                          line_pos: &mut usize|
+     -> Result<()> {
+        if let Some(seq) = insertion(left, right, mode, &args) {
+            for &b in seq {
+                write_base(out, b.to_ascii_uppercase(), line_pos, args.line_width)?;
+            }
+        }
+        Ok(())
+    };
     while let Some((tid, pos)) = pileup.next_column_into(&mut col)? {
+        let (name, length) = ref_seqs.get(tid).context("invalid reference id")?;
+        ensure!(
+            pos <= *length,
+            "alignment extends past {name} length {length}"
+        );
+        if indels && (current_tid != Some(tid) || last_pos + 1 != pos) {
+            emit_insertion(&previous, &[], &mut out, &mut line_pos)?;
+            previous.clear();
+        }
         if current_tid != Some(tid) {
+            compressed = None;
             if let Some(prev) = current_tid {
                 // The covered span of the previous contig is complete: pad
                 // from the last pileup column to its @SQ LN, numbering the
@@ -72,22 +136,53 @@ pub fn run(args: ConsensusArgs) -> Result<()> {
             write_base(&mut out, b'N', &mut line_pos, args.line_width)?;
             last_pos += 1;
         }
-        // `-d` is the samtools consensus MINIMUM depth: below it the
-        // position stays `N`; 0 disables the minimum entirely. Like
-        // bam_consensus.c, the gate counts the column after `-Q` filtering
-        // (the engine already dropped those entries), with reference skips
-        // excluded (`ref_skip` entries are skipped before `depth++`) but
-        // deletions still counting as observations.
-        let depth = col.iter().filter(|o| o.kind != ObsKind::RefSkip).count() as u32;
-        let base = if depth < args.min_depth {
-            b'N'
-        } else {
-            majority(&col, args.call_fraction)
-        };
-        write_base(&mut out, base, &mut line_pos, args.line_width)?;
+        if col.iter().any(|o| o.base == b'=') {
+            let bases = if let Some(cache) = &mut plain {
+                cache
+                    .sequence(name)?
+                    .context("missing reference sequence")?
+            } else {
+                if compressed.is_none() {
+                    let path = args
+                        .reference
+                        .as_deref()
+                        .context("SEQ contains '=' and requires --reference")?;
+                    let mut fasta = noodles_fasta::io::indexed_reader::Builder::default()
+                        .build_from_path(path)?;
+                    compressed =
+                        Some(fasta.query(&noodles_core::Region::new(name.as_bytes(), ..))?);
+                }
+                compressed
+                    .as_ref()
+                    .context("missing reference sequence")?
+                    .sequence()
+                    .as_ref()
+            };
+            let base = bases
+                .get(pos - 1)
+                .context("missing reference base")?
+                .to_ascii_uppercase();
+            for obs in &mut col {
+                if obs.base == b'=' {
+                    obs.base = base;
+                }
+            }
+        }
+        if indels {
+            emit_insertion(&previous, &col, &mut out, &mut line_pos)?;
+        }
+        if let Some(b) = call(&col, mode, indels, &args) {
+            write_base(&mut out, b, &mut line_pos, args.line_width)?;
+        }
+        if indels {
+            std::mem::swap(&mut previous, &mut col);
+        }
         last_pos = pos;
     }
     if let Some(prev) = current_tid {
+        if indels {
+            emit_insertion(&previous, &[], &mut out, &mut line_pos)?;
+        }
         while last_pos < ref_seqs[prev].1 {
             write_base(&mut out, b'N', &mut line_pos, args.line_width)?;
             last_pos += 1;
@@ -121,43 +216,132 @@ fn write_base(out: &mut dyn Write, b: u8, line_pos: &mut usize, width: usize) ->
     Ok(())
 }
 
-fn majority(col: &[PileupObs], threshold: f32) -> u8 {
-    let mut counts = [0u32; 6]; // A C G T N other
-    for o in col {
-        // Deletions (`*`) and reference skips (`>`/`<`) are depth, not
-        // callable bases: only aligned bases take part in the majority.
-        if o.kind != ObsKind::Base {
+fn weight(mode: Mode, q: u8) -> f64 {
+    match (mode, q) {
+        (Mode::QualityWeighted, crate::quality::MISSING) => 0.0,
+        (Mode::QualityWeighted, q) => 1.0 - 10.0f64.powf(-f64::from(q) / 10.0),
+        _ => 1.0,
+    }
+}
+
+fn supported(score: f64, total: f64, fraction: f32) -> bool {
+    total > 0.0 && (score / total) as f32 >= fraction
+}
+
+/// None is an accepted deletion. An uncertain call remains a visible N.
+fn call(col: &[PileupObs], mode: Mode, indels: bool, args: &ConsensusArgs) -> Option<u8> {
+    let mut votes = [0.0; 6]; // A, C, G, T, unknown, deletion
+    let mut depth = 0;
+    for obs in col {
+        if obs.kind == ObsKind::RefSkip {
             continue;
         }
-        let i = match o.base.to_ascii_uppercase() {
-            b'A' => 0,
-            b'C' => 1,
-            b'G' => 2,
-            b'T' => 3,
-            b'N' => 4,
-            _ => 5,
+        let w = weight(mode, obs.qual);
+        if w == 0.0 {
+            continue;
+        }
+        depth += 1;
+        let index = match obs.kind {
+            ObsKind::Deletion if indels || mode == Mode::ReferenceProjected => 5,
+            ObsKind::Deletion => continue,
+            _ => match obs.base.to_ascii_uppercase() {
+                b'A' => 0,
+                b'C' => 1,
+                b'G' => 2,
+                b'T' => 3,
+                _ => 4,
+            },
         };
-        counts[i] += 1;
+        votes[index] += w;
     }
-    let total: u32 = counts.iter().sum();
-    if total == 0 {
-        return b'N';
+    if depth < args.min_depth {
+        return Some(b'N');
     }
-    let (best_i, best) = counts
+    let total = votes.iter().sum::<f64>();
+    if mode == Mode::Iupac {
+        // A minor allele must carry at least one fifth of the column.
+        // Require the selected alleles together to pass the call threshold.
+        let mut mask = 0;
+        let mut combined = 0.0;
+        for (index, &v) in votes[..4].iter().enumerate() {
+            if v > 0.0 && v * 5.0 >= total {
+                mask |= 1 << index;
+                combined += v;
+            }
+        }
+        if combined > votes[4].max(votes[5]) && supported(combined, total, args.call_fraction) {
+            return Some(b"NACMGRSVTWYHKDBN"[mask]);
+        }
+    }
+    let best = votes.iter().copied().fold(0.0, f64::max);
+    if !supported(best, total, args.call_fraction) {
+        return Some(b'N');
+    }
+    let mut winners = votes
         .iter()
         .enumerate()
-        .max_by_key(|&(_, &c)| c)
-        .unwrap_or((4, &0));
-    if (*best as f32) / (total as f32) < threshold {
-        return b'N';
+        .filter(|(_, v)| best - **v <= total * 1e-12);
+    match (winners.next(), winners.next()) {
+        (Some((5, _)), None) if indels => None,
+        (Some((i, _)), None) => Some(b"ACGTNN"[i]),
+        _ => Some(b'N'),
     }
-    match best_i {
-        0 => b'A',
-        1 => b'C',
-        2 => b'G',
-        3 => b'T',
-        _ => b'N',
+}
+
+/// Vote on whole insertion alleles, including the empty allele, so a
+/// minority insertion or a tie cannot change the length of the sequence.
+fn insertion<'a>(
+    left: &'a [PileupObs],
+    right: &'a [PileupObs],
+    mode: Mode,
+    args: &ConsensusArgs,
+) -> Option<&'a [u8]> {
+    if !left.iter().any(|o| o.ins.is_some()) && !right.iter().any(|o| o.leading_ins.is_some()) {
+        return None;
     }
+    // A read spanning the boundary votes once from its left anchor. A
+    // terminal read only provides evidence when it carries an insertion.
+    let trailing = left
+        .iter()
+        .filter(|o| !o.is_end || o.ins.is_some())
+        .map(|o| (o, o.ins.as_deref(), o.ins_min_qual));
+    let leading = right
+        .iter()
+        .filter(|o| o.leading_ins.is_some())
+        .map(|o| (o, o.leading_ins.as_deref(), o.leading_ins_min_qual));
+    let mut votes = std::collections::BTreeMap::<&[u8], f64>::new();
+    let mut depth = 0;
+    for (o, seq, inserted_q) in trailing.chain(leading) {
+        if o.kind == ObsKind::RefSkip {
+            continue;
+        }
+        let q = inserted_q.unwrap_or(o.qual);
+        if q < args.min_baseq {
+            continue;
+        }
+        let w = weight(mode, q).min(weight(mode, o.qual));
+        if w == 0.0 {
+            continue;
+        }
+        depth += 1;
+        *votes.entry(seq.unwrap_or_default()).or_default() += w;
+    }
+    if depth < args.min_depth {
+        return None;
+    }
+    let total = votes.values().sum::<f64>();
+    let (&seq, &best) = votes.iter().max_by(|a, b| a.1.total_cmp(b.1))?;
+    if seq.is_empty()
+        || !supported(best, total, args.call_fraction)
+        || votes
+            .values()
+            .filter(|v| best - **v <= total * 1e-12)
+            .count()
+            != 1
+    {
+        return None;
+    }
+    Some(seq)
 }
 
 #[cfg(test)]
@@ -313,11 +497,10 @@ mod tests {
         let bases = consensus_bases(2, &[read("r1", b"CCCCC"), r2]);
         // The discriminating calls: 3 = C (deletion counts, gate passes) and
         // 4 = N (refskip excluded, depth 1 < 2). Position 5 is a C/T tie at
-        // fraction 0.5, which `--call-fraction 0.5` calls on the later
-        // maximum (T).
+        // fraction 0.5 and must remain N regardless of alphabet order.
         assert_eq!(
             bases,
-            format!("CCCNT{}", "N".repeat(995)),
+            format!("CCCNN{}", "N".repeat(995)),
             "deletions count toward `-d`, refskips do not: {bases:?}",
         );
     }

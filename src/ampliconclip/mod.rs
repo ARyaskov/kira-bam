@@ -12,10 +12,48 @@ use crate::cli::AmpliconclipArgs;
 use crate::io::{BamReader, BamWriter, PgInfo, RecordPolicy, RecordWriter, append_pg};
 use crate::types::{OutputFormat, set_header_order};
 
-#[derive(Debug, Clone, Copy)]
-struct Iv {
-    start: u64,
-    end: u64,
+pub(crate) mod bed;
+use bed::Strand;
+
+#[derive(Default)]
+struct PrimerIndex {
+    /// Ordered by increasing BED start, with a prefix maximum end.
+    left: Vec<(u64, u64)>,
+    /// Ordered by decreasing BED end, with a prefix minimum start.
+    right: Vec<(u64, u64)>,
+}
+
+impl PrimerIndex {
+    fn finish(&mut self) {
+        self.left.sort_unstable_by_key(|&(start, _)| start);
+        let mut farthest = 0;
+        for (_, end) in &mut self.left {
+            farthest = farthest.max(*end);
+            *end = farthest;
+        }
+
+        self.right
+            .sort_unstable_by_key(|&(end, _)| std::cmp::Reverse(end));
+        let mut farthest = u64::MAX;
+        for (_, start) in &mut self.right {
+            farthest = farthest.min(*start);
+            *start = farthest;
+        }
+    }
+
+    fn clip_left(&self, pos: u64, tolerance: u64) -> u64 {
+        let upper = pos.saturating_add(tolerance);
+        let end = self.left.partition_point(|&(start, _)| start <= upper);
+        end.checked_sub(1)
+            .map_or(0, |i| self.left[i].1.saturating_sub(pos))
+    }
+
+    fn clip_right(&self, pos: u64, tolerance: u64) -> u64 {
+        let lower = pos.saturating_sub(tolerance);
+        let end = self.right.partition_point(|&(end, _)| end >= lower);
+        end.checked_sub(1)
+            .map_or(0, |i| pos.saturating_sub(self.right[i].1))
+    }
 }
 
 pub fn run(args: AmpliconclipArgs) -> Result<()> {
@@ -23,7 +61,7 @@ pub fn run(args: AmpliconclipArgs) -> Result<()> {
 }
 
 pub fn run_with_policy(args: AmpliconclipArgs, policy: RecordPolicy) -> Result<()> {
-    let intervals = read_bed(&args.bed)?;
+    let intervals = read_bed(&args.bed, args.strand)?;
 
     let mut reader = BamReader::open_with_reference(&args.input, args.reference.as_deref())
         .context("open input")?;
@@ -40,20 +78,19 @@ pub fn run_with_policy(args: AmpliconclipArgs, policy: RecordPolicy) -> Result<(
     writer.write_header()?;
 
     // Contig names resolved once, not rebuilt as a String per record.
-    let ref_names: Vec<String> = header
+    let primers_by_ref: Vec<_> = header
         .reference_sequences()
         .keys()
-        .map(|n| n.to_string())
+        .map(|name| intervals.get(name.to_string().as_str()))
         .collect();
 
     let mut rec = RecordBuf::default();
     let mut records = RecordWriter::new(policy);
     while reader.read_record_buf(&mut rec)? {
-        if let Some(tid) = rec.reference_sequence_id() {
-            let ref_name = ref_names.get(tid).map(String::as_str).unwrap_or("");
-            if let Some(ivs) = intervals.get(ref_name) {
-                clip_record(&mut rec, ivs, args.hard_clip);
-            }
+        if let Some(tid) = rec.reference_sequence_id()
+            && let Some(Some(primers)) = primers_by_ref.get(tid)
+        {
+            clip_record(&mut rec, primers, &args);
         }
         records.write(&mut writer, &rec)?;
     }
@@ -64,50 +101,64 @@ pub fn run_with_policy(args: AmpliconclipArgs, policy: RecordPolicy) -> Result<(
 
 fn read_bed(
     path: &std::path::Path,
-) -> Result<HashMap<String, Vec<Iv>, std::hash::BuildHasherDefault<FxHasher>>> {
-    let mut out: HashMap<String, Vec<Iv>, std::hash::BuildHasherDefault<FxHasher>> =
-        HashMap::default();
-    for interval in crate::bed::read(path)? {
+    stranded: bool,
+) -> Result<HashMap<String, PrimerIndex, std::hash::BuildHasherDefault<FxHasher>>> {
+    let mut out =
+        HashMap::<String, PrimerIndex, std::hash::BuildHasherDefault<FxHasher>>::default();
+    for interval in bed::read(path)? {
+        anyhow::ensure!(
+            !stranded || interval.strand.is_some(),
+            "{}: line {}: --strand requires a + or - in BED column six",
+            path.display(),
+            interval.line
+        );
         if interval.start == interval.end {
             continue;
         }
-        out.entry(interval.chrom).or_default().push(Iv {
-            start: interval.start + 1,
-            end: interval.end,
-        });
+        let index = out.entry(interval.chrom).or_default();
+        if !stranded || interval.strand == Some(Strand::Forward) {
+            index.left.push((interval.start, interval.end));
+        }
+        if !stranded || interval.strand == Some(Strand::Reverse) {
+            index.right.push((interval.end, interval.start));
+        }
+    }
+    for index in out.values_mut() {
+        index.finish();
     }
     Ok(out)
 }
 
-fn clip_record(rec: &mut RecordBuf, ivs: &[Iv], hard: bool) {
+fn clip_record(rec: &mut RecordBuf, primers: &PrimerIndex, args: &AmpliconclipArgs) {
+    let flags = u16::from(rec.flags());
+    if flags & (0x4 | 0x200) != 0 {
+        return;
+    }
     let start = match rec.alignment_start() {
-        Some(p) => usize::from(p) as u64,
+        Some(p) => usize::from(p) as u64 - 1,
         None => return,
     };
     let end = match rec.alignment_end() {
         Some(p) => usize::from(p) as u64,
         None => return,
     };
-    // How many *reference* bases the overlapping primers cover at each end.
-    let mut left_ref: u64 = 0;
-    let mut right_ref: u64 = 0;
-    for iv in ivs {
-        if iv.end < start || iv.start > end {
-            continue;
-        }
-        if iv.start <= start && iv.end >= start {
-            // 5' overlap
-            left_ref = left_ref.max(iv.end - start + 1);
-        }
-        if iv.start <= end && iv.end >= end {
-            // 3' overlap
-            right_ref = right_ref.max(end - iv.start + 1);
-        }
-    }
+    // The forward 5' boundary is the zero-based start. The reverse 5'
+    // boundary is the exclusive end, numerically equal to the SAM end.
+    let reverse = flags & 0x10 != 0;
+    let left_ref = if args.both_ends || !reverse {
+        primers.clip_left(start, args.tolerance)
+    } else {
+        0
+    };
+    let right_ref = if args.both_ends || reverse {
+        primers.clip_right(end, args.tolerance)
+    } else {
+        0
+    };
     if left_ref == 0 && right_ref == 0 {
         return;
     }
-    apply_clip(rec, left_ref, right_ref, hard);
+    apply_clip(rec, left_ref, right_ref, args.hard_clip);
 }
 
 /// Result of walking one end of a CIGAR far enough to cover `want` reference
@@ -198,19 +249,20 @@ fn apply_clip(rec: &mut RecordBuf, left_ref: u64, right_ref: u64, hard: bool) {
     ] {
         rec.data_mut().remove(&tag);
     }
+    if hard {
+        // These offsets and lengths describe the original sequence.
+        for tag in [
+            Tag::new(b'M', b'M'),
+            Tag::new(b'M', b'L'),
+            Tag::new(b'M', b'N'),
+        ] {
+            rec.data_mut().remove(&tag);
+        }
+    }
 
     let aligned = out
         .iter()
         .any(|o| o.kind().consumes_reference() && o.kind().consumes_read());
-    if !aligned {
-        // Nothing of the read survives outside the primers. samtools drops such
-        // reads out of the alignment rather than emitting a clip-only CIGAR.
-        let flags = u16::from(rec.flags()) | 0x4;
-        *rec.flags_mut() = flags.into();
-        *rec.cigar_mut() = Cigar::from(Vec::new());
-        return;
-    }
-
     if hard {
         // Hard clipping physically removes the bases, so SEQ/QUAL shrink by the
         // read bases taken off each end — measured in read space, which is the
@@ -225,16 +277,23 @@ fn apply_clip(rec: &mut RecordBuf, left_ref: u64, right_ref: u64, hard: bool) {
         *rec.quality_scores_mut() = new_qual.into();
     }
 
-    *rec.cigar_mut() = Cigar::from(out);
-
-    // POS moves to the first reference base still aligned.
+    // A complete left hard clip has no new alignment start. For a
+    // complete soft clip samtools advances POS by the clipped span.
     if left.ref_bases > 0
+        && !(hard && left.ops_consumed == ops.len())
         && let Some(p) = rec.alignment_start()
     {
         let new_start = usize::from(p) as u64 + left.ref_bases;
         if let Ok(p) = noodles_core::Position::try_from(new_start as usize) {
             *rec.alignment_start_mut() = Some(p);
         }
+    }
+    if aligned {
+        *rec.cigar_mut() = Cigar::from(out);
+    } else {
+        *rec.flags_mut() |= noodles_sam::alignment::record::Flags::UNMAPPED;
+        *rec.mapping_quality_mut() = Some(noodles_sam::alignment::record::MappingQuality::MIN);
+        *rec.cigar_mut() = Cigar::default();
     }
 }
 

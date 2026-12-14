@@ -5,7 +5,7 @@ use clap::Parser;
 /// Soft-clip reads at primer boundaries defined in a BED file.
 #[derive(Parser, Debug)]
 pub struct AmpliconclipArgs {
-    /// Input BAM/SAM (coordinate-sorted).
+    /// Input BAM/SAM (any order).
     #[arg(value_name = "IN")]
     pub input: PathBuf,
 
@@ -18,8 +18,24 @@ pub struct AmpliconclipArgs {
     pub output: PathBuf,
 
     /// Hard-clip instead of soft-clip.
-    #[arg(long = "hard-clip")]
+    #[arg(long = "hard-clip", conflicts_with = "soft_clip")]
     pub hard_clip: bool,
+
+    /// Soft-clip primers (the default).
+    #[arg(long = "soft-clip")]
+    pub soft_clip: bool,
+
+    /// Clip at both ends. By default, only the read's 5' end is clipped.
+    #[arg(long)]
+    pub both_ends: bool,
+
+    /// Match the primer in BED column six to the clipping direction.
+    #[arg(long)]
+    pub strand: bool,
+
+    /// Match positions up to this many bases outside a primer boundary.
+    #[arg(long, default_value_t = 5)]
+    pub tolerance: u64,
 
     /// Accepted for CLI compatibility. This command runs single-threaded.
     #[arg(short = '@', long = "threads", default_value_t = 4)]

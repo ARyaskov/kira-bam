@@ -337,7 +337,11 @@ impl RefCache {
         let entries = load_or_build_fai(fasta, false)?;
         let mut names = std::collections::HashMap::with_capacity(entries.len());
         for (index, entry) in entries.iter().enumerate() {
-            names.entry(entry.name.clone()).or_insert(index);
+            ensure!(
+                names.insert(entry.name.clone(), index).is_none(),
+                "duplicate FASTA reference {}",
+                entry.name
+            );
         }
         let file =
             File::open(fasta).with_context(|| format!("open reference {}", fasta.display()))?;
@@ -348,6 +352,12 @@ impl RefCache {
             cached: None,
             seq: Vec::new(),
         })
+    }
+
+    pub(crate) fn reference_length(&self, name: &str) -> Option<u64> {
+        self.names
+            .get(name)
+            .map(|&index| self.entries[index].length)
     }
 
     /// The full sequence of `name`, loading it if another contig is cached.

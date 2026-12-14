@@ -14,6 +14,7 @@ use noodles_sam::Header;
 
 use crate::cli::CatArgs;
 use crate::io::{BGZF_EOF, BamReader, BufferedOutput, PgInfo, append_pg, ensure_distinct_output};
+use crate::reference::ReferenceDictionary;
 
 pub fn run(args: CatArgs) -> Result<()> {
     let header_src = args.header_from.as_ref().unwrap_or(&args.inputs[0]);
@@ -29,11 +30,21 @@ pub fn run(args: CatArgs) -> Result<()> {
     append_pg(&mut header, &PgInfo::new("cat", !args.no_pg))?;
 
     // Checked up front so a mismatch leaves no half-written output.
+    let mut dictionary = ReferenceDictionary::from_headers([&header])?;
     for input in &args.inputs {
         let r = BamReader::open_with_reference(input, args.reference.as_deref())
             .with_context(|| format!("open {}", input.display()))?;
         check_same_references(&header, r.header(), input)?;
+        dictionary
+            .add_header(r.header())
+            .with_context(|| format!("check references in {}", input.display()))?;
     }
+    if let Some(path) = args.reference.as_deref() {
+        dictionary.validate_fasta_path(path, "cat")?;
+    } else if args.inputs.len() > 1 || args.header_from.is_some() {
+        dictionary.warn_unverified("cat");
+    }
+    dictionary.remove_unverified_checksums(&mut header);
 
     let mut sink = BufferedOutput::create(Some(&args.output))?;
 

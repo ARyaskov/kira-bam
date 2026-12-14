@@ -15,16 +15,20 @@ const FLAG_UNMAP: u16 = 0x4;
 const FLAG_MUNMAP: u16 = 0x8;
 const FLAG_REVERSE: u16 = 0x10;
 const FLAG_MATE_REVERSE: u16 = 0x20;
+const FLAG_READ1: u16 = 0x40;
+const FLAG_READ2: u16 = 0x80;
 const FLAG_SECONDARY: u16 = 0x100;
+const FLAG_QCFAIL: u16 = 0x200;
 const FLAG_DUP: u16 = 0x400;
 const FLAG_SUPPLEMENTARY: u16 = 0x800;
+const EXCLUDE_ALWAYS: u16 = FLAG_SECONDARY | FLAG_SUPPLEMENTARY | FLAG_UNMAP;
 
 /// One end of a duplicate key. The barcode is hashed rather than stored: it only
 /// takes part in equality, and the winner map holds one entry per distinct key.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct ReadKey {
     tid: i32,
-    pos5: i32,
+    pos5: i64,
     strand: u8,
     barcode: u64,
 }
@@ -74,7 +78,7 @@ impl DupStats {
 /// keeping *both* reads of the winner.
 #[derive(Clone, Debug)]
 struct TemplateWinner {
-    score: u32,
+    rank: (bool, u64),
     qname: InlineName,
 }
 
@@ -110,20 +114,33 @@ impl InlineName {
 }
 
 /// Per-record dedup facts extracted once and reused in both passes.
-struct Examined {
+struct Examined<'a> {
     key: DupKey,
     is_pair: bool,
-    qname: Vec<u8>,
-    score: u32,
+    qname: &'a [u8],
+    score: u64,
+    qc_fail: bool,
+}
+
+/// Controls which records participate and how paired templates are compared.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MarkdupPolicy {
+    /// Group paired reads by clipped coordinates and choose by name, without MC/ms.
+    pub allow_approximate: bool,
+    /// Include QC-failed reads. QC status takes precedence over score for pairs.
+    pub include_fails: bool,
+}
+
+impl MarkdupPolicy {
+    fn excludes(self, flags: u16) -> bool {
+        flags & EXCLUDE_ALWAYS != 0 || (!self.include_fails && flags & FLAG_QCFAIL != 0)
+    }
 }
 
 /// How many distinct duplicate keys to size the winner map for.
 ///
 /// Each doubling of the map has both tables live at once, and that transient sets
-/// peak memory; one counting scan of the fixed-position fields avoids it. Whether
-/// mates share a key depends on `MC`: without it the mate's end comes from
-/// `PNEXT`, so a reverse-strand mate keys differently from itself and the input
-/// yields twice as many keys.
+/// peak memory. Both mates normally share one duplicate key.
 /// Extrapolated from a sample at the head of the file rather than counted by a
 /// full pass.
 ///
@@ -132,7 +149,7 @@ struct Examined {
 /// factor of two on real data, which is all presizing needs: it exists to avoid
 /// repeated doubling from empty, not to be exact. The estimate is clamped so a
 /// pathological sample cannot ask for an absurd allocation.
-fn estimate_key_count(args: &MarkdupArgs) -> Result<usize> {
+fn estimate_key_count(args: &MarkdupArgs, policy: MarkdupPolicy) -> Result<usize> {
     const SAMPLE: usize = 1000;
     const MIN_CAPACITY: usize = 1 << 12;
     const MAX_CAPACITY: usize = 1 << 28;
@@ -147,7 +164,6 @@ fn estimate_key_count(args: &MarkdupArgs) -> Result<usize> {
     let mut seen: u64 = 0;
     let mut examinable: u64 = 0;
     let mut paired: u64 = 0;
-    let mut mates_share_keys = false;
 
     while seen < SAMPLE as u64 {
         if !reader.read_record_buf(&mut rec)? {
@@ -155,18 +171,12 @@ fn estimate_key_count(args: &MarkdupArgs) -> Result<usize> {
         }
         seen += 1;
         let flags = u16::from(rec.flags());
-        if flags & (FLAG_SECONDARY | FLAG_SUPPLEMENTARY | FLAG_UNMAP) != 0 {
+        if policy.excludes(flags) {
             continue;
         }
         examinable += 1;
-        if flags & FLAG_PAIRED != 0 {
+        if has_mapped_mate(flags) {
             paired += 1;
-            // Whether mates share a key depends on `MC`: without it the mate's
-            // end comes from `PNEXT`, so a reverse-strand mate keys differently
-            // from itself and the input yields twice as many keys.
-            if flags & FLAG_MUNMAP == 0 && rec.data().get(&Tag::MATE_CIGAR).is_some() {
-                mates_share_keys = true;
-            }
         }
     }
 
@@ -184,16 +194,16 @@ fn estimate_key_count(args: &MarkdupArgs) -> Result<usize> {
     };
 
     let examinable_total = total_records.saturating_mul(examinable) / seen;
-    let paired_input = paired * 2 > examinable;
-    let keys = if paired_input && mates_share_keys {
-        examinable_total / 2
-    } else {
-        examinable_total
-    };
+    let keys = examinable_total - total_records.saturating_mul(paired) / seen / 2;
     Ok((keys as usize).clamp(MIN_CAPACITY, MAX_CAPACITY))
 }
 
 pub fn run(args: MarkdupArgs) -> Result<()> {
+    run_with_policy(args, MarkdupPolicy::default())
+}
+
+/// Mark duplicates in a file using the specified input and filtering policy.
+pub fn run_with_policy(args: MarkdupArgs, policy: MarkdupPolicy) -> Result<()> {
     anyhow::ensure!(
         args.input != std::path::Path::new("-"),
         "markdup requires a file it can read more than once"
@@ -206,9 +216,13 @@ pub fn run(args: MarkdupArgs) -> Result<()> {
     let mut header = reader.header().clone();
     append_pg(&mut header, &PgInfo::new("markdup", !args.no_pg))?;
 
-    let barcode_tag = parse_barcode_tag(args.barcode_tag.as_deref())?;
+    let examiner = Examiner {
+        barcode_tag: parse_barcode_tag(args.barcode_tag.as_deref())?,
+        ancient: args.mode_ancient,
+        policy,
+    };
     let mut winners: WinnerMap =
-        HashMap::with_capacity_and_hasher(estimate_key_count(&args)?, Default::default());
+        HashMap::with_capacity_and_hasher(estimate_key_count(&args, policy)?, Default::default());
     // Optical-duplicate accounting is opt-in (`-d > 0`): only then do we retain
     // per-group flow-cell coordinates, so the default path stays lean on memory.
     let mut optical: Option<
@@ -218,13 +232,8 @@ pub fn run(args: MarkdupArgs) -> Result<()> {
 
     let mut rec = RecordBuf::default();
     while reader.read_record_buf(&mut rec)? {
-        if let Some(ex) = examine(&rec, barcode_tag, args.mode_ancient) {
-            stats.examined += 1;
-            if ex.is_pair {
-                stats.paired_examined += 1;
-            } else {
-                stats.single_examined += 1;
-            }
+        if let Some(ex) = examiner.examine(&rec, None)? {
+            count_examined(&mut stats, &ex);
             if let Some(groups) = optical.as_mut()
                 && let Some(loc) = parse_optical_loc(rec.name().map(AsRef::as_ref).unwrap_or(&[]))
             {
@@ -251,10 +260,10 @@ pub fn run(args: MarkdupArgs) -> Result<()> {
         let mut names = DupNames::default();
         let mut rec = RecordBuf::default();
         while reader.read_record_buf(&mut rec)? {
-            if let Some(ex) = examine(&rec, barcode_tag, args.mode_ancient)
+            if let Some(ex) = examiner.examine(&rec, None)?
                 && template_lost(&winners, &ex)
             {
-                names.insert(ex.qname);
+                names.insert(ex.qname.to_vec());
             }
         }
         Some(names)
@@ -291,11 +300,11 @@ pub fn run(args: MarkdupArgs) -> Result<()> {
     let mut emitted: u64 = 0;
     while reader.read_record_buf(&mut rec)? {
         read_total += 1;
-        let dup = match examine(&rec, barcode_tag, args.mode_ancient) {
+        let dup = match examiner.examine(&rec, None)? {
             Some(ex) => is_template_dup(&winners, &ex, &mut stats),
             None => match &dup_names {
                 Some(names) if is_supplementary_or_secondary(&rec) => {
-                    names.contains(&record_name(&rec))
+                    names.contains(record_name(&rec))
                 }
                 _ => false,
             },
@@ -338,153 +347,330 @@ pub struct MarkdupOptions {
     pub supplementary: bool,
 }
 
-/// Mark PCR/library duplicates on `records` in place, returning stats.
+/// Mark PCR/library duplicates in a coordinate-sorted record slice.
 ///
-/// This in-memory helper (used by the fused `sort --markdup` path) does not
-/// compute optical duplicates — `DupStats::optical_duplicates` stays 0. The
-/// standalone `markdup -d` command does the optical pass (see [`run`]).
-///
-/// **Preconditions:**
-/// * `records` is sorted by coordinate (TID, position).
-/// * Each record's mate pointer (PNEXT, mate-reference-id) is correct, and ideally
-///   the `MC` tag is present (run `kira-bam fixmate -m` first) so the mate's
-///   *unclipped* 5′ end can be reconstructed for clipped reads. Without `MC` we
-///   key on the clipped PNEXT, which is an approximation for soft/hard-clipped
-///   mates.
-///
-/// **Algorithm:** the same template-aware logic as the standalone two-pass
-/// markdup (`markdup::run`). We extract a `DupKey` per record, pick the
-/// best-scoring *template* (by qname) per key, then flag every read of the
-/// losing templates (FLAG 0x400) — keeping both mates of the winner. The
-/// advantage over the two-pass version is that records never leave RAM, so we
-/// save one full BAM read+decode pass (~60 s for chr20 30× WGS).
-///
-/// The pass is parallelisable over chunks because the dup key is
-/// position-local; future work could shard by (TID, position-bucket) and
-/// merge winner maps. Today we keep it single-threaded for correctness
-/// margin.
+/// When MC/ms are missing or invalid, reconstruct paired keys and combined
+/// quality scores from the available primary mates. A mapped mate outside the
+/// slice still requires valid MC/ms and mate coordinates. Optical detection is
+/// available through the file API only.
 pub fn mark_duplicates_in_memory(
     records: &mut [RecordBuf],
     options: &MarkdupOptions,
 ) -> Result<DupStats> {
-    use noodles_sam::alignment::record::Flags;
-    let barcode_tag = parse_barcode_tag(options.barcode_tag.as_deref())?;
-    let ancient = options.ancient;
+    mark_duplicates_in_memory_with_policy(records, options, MarkdupPolicy::default())
+}
 
-    let mut winners: WinnerMap = HashMap::default();
+/// Mark duplicates in a coordinate-sorted slice with a custom filtering policy.
+pub fn mark_duplicates_in_memory_with_policy(
+    records: &mut [RecordBuf],
+    options: &MarkdupOptions,
+    policy: MarkdupPolicy,
+) -> Result<DupStats> {
+    mark_memory(records, options, policy, !policy.allow_approximate)
+}
+
+/// Mark duplicates in a coordinate-sorted slice using the file API's input
+/// contract. Mapped pairs must have valid MC/ms and mate coordinates.
+pub fn mark_duplicates_in_memory_strict(
+    records: &mut [RecordBuf],
+    options: &MarkdupOptions,
+) -> Result<DupStats> {
+    mark_memory(records, options, MarkdupPolicy::default(), false)
+}
+
+fn mark_memory(
+    records: &mut [RecordBuf],
+    options: &MarkdupOptions,
+    policy: MarkdupPolicy,
+    reconstruct: bool,
+) -> Result<DupStats> {
+    let examiner = Examiner {
+        barcode_tag: parse_barcode_tag(options.barcode_tag.as_deref())?,
+        ancient: options.ancient,
+        policy,
+    };
+    let mates = if reconstruct {
+        collect_mates_to_reconstruct(records, policy)
+    } else {
+        MateMap::default()
+    };
+    let mut winners = WinnerMap::default();
     let mut stats = DupStats::default();
-
-    // Pass A — pick the winning template per key.
     for rec in records.iter() {
-        if let Some(ex) = examine(rec, barcode_tag, ancient) {
-            stats.examined += 1;
-            if ex.is_pair {
-                stats.paired_examined += 1;
-            } else {
-                stats.single_examined += 1;
-            }
+        if let Some(ex) = examiner.examine_with_mates(rec, &mates)? {
+            count_examined(&mut stats, &ex);
             update_winner(&mut winners, ex);
         }
     }
 
-    // Pass B — flag every read whose template lost (both mates of a losing pair,
-    // never a mate of the winner), collecting the losing names if `-S` asked for
-    // their supplementary and secondary alignments too.
+    // Keep decisions separate from mutation so either end can still read its
+    // mate while sharing one key and score.
+    let mut flags = Vec::with_capacity(records.len());
     let mut dup_names: Option<DupNames> = options.supplementary.then(DupNames::default);
-    for rec in records.iter_mut() {
-        let dup = match examine(rec, barcode_tag, ancient) {
-            Some(ex) => {
-                let dup = is_template_dup(&winners, &ex, &mut stats);
-                if dup && let Some(names) = dup_names.as_mut() {
-                    names.insert(ex.qname);
-                }
-                dup
+    for rec in records.iter() {
+        let dup = if let Some(ex) = examiner.examine_with_mates(rec, &mates)? {
+            let dup = is_template_dup(&winners, &ex, &mut stats);
+            if dup && let Some(names) = dup_names.as_mut() {
+                names.insert(ex.qname.to_vec());
             }
-            None => false,
+            dup
+        } else {
+            false
         };
-        if dup {
-            let cur = u16::from(rec.flags());
-            *rec.flags_mut() = Flags::from(cur | FLAG_DUP);
-        }
+        flags.push(dup);
     }
-
-    // Pass C — the supplementary and secondary records, which pass B skipped
-    // because their own coordinates give them a different key than their primary.
-    if let Some(names) = &dup_names {
-        for rec in records.iter_mut() {
-            if is_supplementary_or_secondary(rec) && names.contains(&record_name(rec)) {
-                let cur = u16::from(rec.flags());
-                *rec.flags_mut() = Flags::from(cur | FLAG_DUP);
-            }
+    for (rec, dup) in records.iter_mut().zip(flags) {
+        if dup
+            || dup_names.as_ref().is_some_and(|names| {
+                is_supplementary_or_secondary(rec) && names.contains(record_name(rec))
+            })
+        {
+            let flags = u16::from(rec.flags()) | FLAG_DUP;
+            *rec.flags_mut() = flags.into();
         }
     }
     Ok(stats)
 }
 
-/// Extract the dedup facts for one record, or `None` if it isn't a primary
-/// mapped read (and thus never examined for duplication).
-fn examine(rec: &RecordBuf, barcode_tag: Option<Tag>, ancient: bool) -> Option<Examined> {
-    let flags = u16::from(rec.flags());
-    if (flags & (FLAG_SECONDARY | FLAG_SUPPLEMENTARY | FLAG_UNMAP)) != 0 {
-        return None;
-    }
-    let rk = read_key(rec, barcode_tag, ancient)?;
-    let (key, is_pair) = match mate_key(rec, barcode_tag, ancient) {
-        Some(mk) => (DupKey::Pair(PairKey::new(rk, mk)), true),
-        None => (DupKey::Single(rk), false),
-    };
-    let qname: Vec<u8> = rec.name().map(|n| n.to_vec()).unwrap_or_default();
-    // Template score: a pair scores own quality + the mate's quality sum (the `ms`
-    // tag from `fixmate -m`), so BOTH mates compute the same value and we rank
-    // whole templates. Without `ms` we use the read's own quality — still
-    // template-consistent for marking, just a coarser tiebreak.
-    let score = base_quality_sum(rec)
-        + if is_pair {
-            mate_score(rec).unwrap_or(0)
-        } else {
-            0
-        };
-    Some(Examined {
-        key,
-        is_pair,
-        qname,
-        score,
-    })
+#[derive(Default)]
+struct PrimaryPair<'a> {
+    ends: [Option<&'a RecordBuf>; 2],
+    ambiguous: bool,
 }
 
-/// Fold one examined record into the per-key winner map (higher score wins;
-/// qname breaks ties deterministically). Seeing the winner's own mate again is a
-/// no-op.
-fn update_winner(winners: &mut WinnerMap, ex: Examined) {
+impl<'a> PrimaryPair<'a> {
+    fn insert(&mut self, rec: &'a RecordBuf) {
+        if let Some(end) = segment_index(u16::from(rec.flags())) {
+            self.ambiguous |= self.ends[end].replace(rec).is_some();
+        } else {
+            self.ambiguous = true;
+        }
+    }
+
+    fn mate(&self, flags: u16) -> Option<&'a RecordBuf> {
+        let end = segment_index(flags)?;
+        if self.ambiguous {
+            return None;
+        }
+        self.ends[1 - end]
+    }
+}
+
+fn segment_index(flags: u16) -> Option<usize> {
+    match flags & (FLAG_READ1 | FLAG_READ2) {
+        FLAG_READ1 => Some(0),
+        FLAG_READ2 => Some(1),
+        _ => None,
+    }
+}
+
+type MateMap<'a> = HashMap<&'a [u8], PrimaryPair<'a>, std::hash::BuildHasherDefault<FxHasher>>;
+
+fn collect_mates_to_reconstruct(records: &[RecordBuf], policy: MarkdupPolicy) -> MateMap<'_> {
+    // Prepared paired reads take the shared MC/ms path. If either end needs
+    // reconstruction, use the actual alignments on both ends of that template.
+    let mut pairs = MateMap::default();
+    for rec in records {
+        let flags = u16::from(rec.flags());
+        if !policy.excludes(flags)
+            && has_mapped_mate(flags)
+            && !record_name(rec).is_empty()
+            && (rec.mate_reference_sequence_id().is_none()
+                || rec.mate_alignment_start().is_none()
+                || mate_score(rec).is_none()
+                || mate_cigar_bytes(rec)
+                    .and_then(parse_mate_cigar_clips)
+                    .is_none())
+        {
+            pairs.entry(record_name(rec)).or_default();
+        }
+    }
+    if !pairs.is_empty() {
+        for rec in records {
+            let flags = u16::from(rec.flags());
+            if flags & EXCLUDE_ALWAYS == 0
+                && has_mapped_mate(flags)
+                && let Some(pair) = pairs.get_mut(record_name(rec))
+            {
+                pair.insert(rec);
+            }
+        }
+    }
+    pairs
+}
+
+fn has_mapped_mate(flags: u16) -> bool {
+    flags & (FLAG_PAIRED | FLAG_MUNMAP) == FLAG_PAIRED
+}
+
+struct Examiner {
+    barcode_tag: Option<Tag>,
+    ancient: bool,
+    policy: MarkdupPolicy,
+}
+
+impl Examiner {
+    fn examine_with_mates<'a>(
+        &self,
+        rec: &'a RecordBuf,
+        mates: &MateMap<'_>,
+    ) -> Result<Option<Examined<'a>>> {
+        let mate = mates
+            .get(record_name(rec))
+            .and_then(|pair| pair.mate(u16::from(rec.flags())));
+        self.examine(rec, mate)
+    }
+
+    fn examine<'a>(
+        &self,
+        rec: &'a RecordBuf,
+        mate: Option<&RecordBuf>,
+    ) -> Result<Option<Examined<'a>>> {
+        let flags = u16::from(rec.flags());
+        if self.policy.excludes(flags) {
+            return Ok(None);
+        }
+        let qname = record_name(rec);
+        let approximate_pair = self.policy.allow_approximate && has_mapped_mate(flags);
+        let own =
+            read_key(rec, self.barcode_tag, self.ancient, approximate_pair).with_context(|| {
+                format!(
+                    "markdup: mapped read {} lacks coordinates",
+                    String::from_utf8_lossy(qname)
+                )
+            })?;
+        let mut score = if approximate_pair {
+            0
+        } else {
+            u64::from(base_quality_sum(rec))
+        };
+        let key = if has_mapped_mate(flags) {
+            anyhow::ensure!(
+                !qname.is_empty(),
+                "markdup: a mapped pair requires a read name"
+            );
+            let other = if let Some(mate) = mate {
+                score += u64::from(base_quality_sum(mate));
+                read_key(mate, self.barcode_tag, self.ancient, false).with_context(|| {
+                    format!(
+                        "markdup: mate of {} lacks coordinates",
+                        String::from_utf8_lossy(qname)
+                    )
+                })?
+            } else {
+                let (other, ms) = self.mate_from_record(rec, own.barcode)?;
+                score += u64::from(ms);
+                other
+            };
+            DupKey::Pair(PairKey::new(own, other))
+        } else {
+            DupKey::Single(own)
+        };
+        Ok(Some(Examined {
+            key,
+            is_pair: has_mapped_mate(flags),
+            qname,
+            score,
+            qc_fail: flags & FLAG_QCFAIL != 0,
+        }))
+    }
+
+    fn mate_from_record(&self, rec: &RecordBuf, barcode: u64) -> Result<(ReadKey, u32)> {
+        let name = || String::from_utf8_lossy(record_name(rec));
+        let tid = rec.mate_reference_sequence_id().with_context(|| {
+            format!(
+                "markdup: read {} lacks mate reference; run fixmate -m first",
+                name()
+            )
+        })? as i32;
+        let pnext = rec
+            .mate_alignment_start()
+            .with_context(|| {
+                format!(
+                    "markdup: read {} lacks mate position; run fixmate -m first",
+                    name()
+                )
+            })?
+            .get() as i64;
+        let mate_reverse = u16::from(rec.flags()) & FLAG_MATE_REVERSE != 0;
+        let strand = u8::from(mate_reverse && !self.ancient);
+        let (pos5, ms) = if self.policy.allow_approximate {
+            // Use clipped coordinates for BOTH ends. A score from only one
+            // end could otherwise give the two mates different winners.
+            (pnext, 0)
+        } else {
+            let (left_clip, right_clip, span) = mate_cigar_bytes(rec)
+                .and_then(parse_mate_cigar_clips)
+                .with_context(|| {
+                    format!(
+                        "markdup: read {} requires a valid MC tag; run fixmate -m first",
+                        name()
+                    )
+                })?;
+            let ms = mate_score(rec).with_context(|| {
+                format!(
+                    "markdup: read {} requires a nonnegative integer ms tag; run fixmate -m first",
+                    name()
+                )
+            })?;
+            let pos5 = if mate_reverse {
+                pnext + span - 1 + right_clip
+            } else {
+                pnext - left_clip
+            };
+            (pos5, ms)
+        };
+        Ok((
+            ReadKey {
+                tid,
+                pos5,
+                strand,
+                barcode,
+            },
+            ms,
+        ))
+    }
+}
+
+fn count_examined(stats: &mut DupStats, ex: &Examined<'_>) {
+    stats.examined += 1;
+    if ex.is_pair {
+        stats.paired_examined += 1;
+    } else {
+        stats.single_examined += 1;
+    }
+}
+
+/// Rank each template by its best candidate. For pairs, as in samtools,
+/// passing QC takes precedence over score. Qname breaks ties deterministically.
+fn update_winner(winners: &mut WinnerMap, ex: Examined<'_>) {
+    let rank = (!ex.is_pair || !ex.qc_fail, ex.score);
     match winners.entry(ex.key) {
         Entry::Vacant(v) => {
             v.insert(TemplateWinner {
-                score: ex.score,
-                qname: InlineName::new(&ex.qname),
+                rank,
+                qname: InlineName::new(ex.qname),
             });
         }
         Entry::Occupied(mut o) => {
             let w = o.get_mut();
-            if ex.qname == w.qname.as_bytes() {
-                return; // same template (the other mate) — not a competitor
-            }
-            if ex.score > w.score
-                || (ex.score == w.score && ex.qname.as_slice() < w.qname.as_bytes())
-            {
-                w.score = ex.score;
-                w.qname = InlineName::new(&ex.qname);
+            if rank > w.rank || (rank == w.rank && ex.qname < w.qname.as_bytes()) {
+                w.rank = rank;
+                if ex.qname != w.qname.as_bytes() {
+                    w.qname = InlineName::new(ex.qname);
+                }
             }
         }
     }
 }
 
 /// Is this record's template a duplicate (i.e. not the winner for its key)?
-fn template_lost(winners: &WinnerMap, ex: &Examined) -> bool {
+fn template_lost(winners: &WinnerMap, ex: &Examined<'_>) -> bool {
     matches!(winners.get(&ex.key), Some(w) if w.qname.as_bytes() != ex.qname)
 }
 
 /// [`template_lost`], also updating the duplicate counters. Call once per record.
-fn is_template_dup(winners: &WinnerMap, ex: &Examined, stats: &mut DupStats) -> bool {
+fn is_template_dup(winners: &WinnerMap, ex: &Examined<'_>, stats: &mut DupStats) -> bool {
     let dup = template_lost(winners, ex);
     if dup {
         if ex.is_pair {
@@ -507,8 +693,8 @@ fn is_supplementary_or_secondary(rec: &RecordBuf) -> bool {
     u16::from(rec.flags()) & (FLAG_SECONDARY | FLAG_SUPPLEMENTARY) != 0
 }
 
-fn record_name(rec: &RecordBuf) -> Vec<u8> {
-    rec.name().map(|n| n.to_vec()).unwrap_or_default()
+fn record_name(rec: &RecordBuf) -> &[u8] {
+    rec.name().map(AsRef::as_ref).unwrap_or_default()
 }
 
 /// Mate score (`ms` tag, written by `fixmate -m`): the sum of the mate's base
@@ -516,11 +702,11 @@ fn record_name(rec: &RecordBuf) -> Vec<u8> {
 fn mate_score(rec: &RecordBuf) -> Option<u32> {
     use noodles_sam::alignment::record_buf::data::field::Value;
     match rec.data().get(&Tag::new(b'm', b's')) {
-        Some(Value::Int32(v)) => Some((*v).max(0) as u32),
+        Some(Value::Int32(v)) => u32::try_from(*v).ok(),
         Some(Value::UInt32(v)) => Some(*v),
-        Some(Value::Int16(v)) => Some((*v).max(0) as u32),
+        Some(Value::Int16(v)) => u32::try_from(*v).ok(),
         Some(Value::UInt16(v)) => Some(*v as u32),
-        Some(Value::Int8(v)) => Some((*v).max(0) as u32),
+        Some(Value::Int8(v)) => u32::try_from(*v).ok(),
         Some(Value::UInt8(v)) => Some(*v as u32),
         _ => None,
     }
@@ -603,10 +789,10 @@ fn parse_u32_ascii(b: &[u8]) -> Option<u32> {
 /// mates of a pair by qname hash).
 fn optical_collect(
     groups: &mut HashMap<DupKey, OpticalGroup, std::hash::BuildHasherDefault<FxHasher>>,
-    ex: &Examined,
+    ex: &Examined<'_>,
     loc: OpticalLoc,
 ) {
-    let h = fxhash_bytes(&ex.qname);
+    let h = fxhash_bytes(ex.qname);
     let g = groups.entry(ex.key).or_insert_with(|| OpticalGroup {
         is_pair: ex.is_pair,
         seen: Default::default(),
@@ -690,173 +876,115 @@ fn extract_barcode(rec: &RecordBuf, tag: Option<Tag>) -> u64 {
     }
 }
 
-fn unclipped_5_prime(rec: &RecordBuf) -> i32 {
-    use noodles_sam::alignment::record::cigar::op::Kind;
-    use noodles_sam::alignment::record_buf::Cigar;
-    let flags = u16::from(rec.flags());
-    let pos = rec
-        .alignment_start()
-        .map(|p| usize::from(p) as i32)
-        .unwrap_or(0);
-    let cigar: &Cigar = rec.cigar();
-    if (flags & FLAG_REVERSE) == 0 {
-        // Leading-clip length on forward strand.
-        let mut clip: i32 = 0;
-        for op in cigar.as_ref().iter() {
-            match op.kind() {
-                Kind::SoftClip | Kind::HardClip => clip += op.len() as i32,
-                _ => break,
-            }
-        }
-        pos - clip
-    } else {
-        // Reverse strand: compute pos + ref_consumed - 1 + trailing_clip.
-        //
-        // Old code did `let ops: Vec<_> = cigar.as_ref().iter().collect()` and
-        // then walked it twice (rev for trailing clip, forward for ref
-        // consumed). That allocates a Vec per record — 6 M allocations on
-        // a chr20 30× WGS run, half the records being reverse-strand. Here
-        // we walk the CIGAR a single time, accumulating both quantities, and
-        // do the "first non-clip from the end" check by latching: any
-        // non-clip op resets `trailing_clip` to 0. The result is identical
-        // because by definition only the contiguous trailing clip ops
-        // contribute.
-        let mut ref_consumed: i32 = 0;
-        let mut trailing_clip: i32 = 0;
-        for op in cigar.as_ref().iter() {
+fn unclipped_5_prime(rec: &RecordBuf, pos: i64, reverse: bool) -> i64 {
+    use noodles_sam::alignment::record::cigar::{Op, op::Kind};
+
+    let ops = rec.cigar().as_ref();
+    let is_clip = |op: &Op| matches!(op.kind(), Kind::SoftClip | Kind::HardClip);
+    if reverse {
+        let mut span = 0;
+        let mut trailing_clip = 0;
+        for op in ops {
             if op.kind().consumes_reference() {
-                ref_consumed += op.len() as i32;
+                span += op.len() as i64;
             }
-            match op.kind() {
-                Kind::SoftClip | Kind::HardClip => trailing_clip += op.len() as i32,
-                _ => trailing_clip = 0,
+            if is_clip(op) {
+                trailing_clip += op.len() as i64;
+            } else {
+                trailing_clip = 0;
             }
         }
-        pos + ref_consumed - 1 + trailing_clip
+        pos + span - 1 + trailing_clip
+    } else {
+        let leading_clip: i64 = ops
+            .iter()
+            .take_while(|op| is_clip(op))
+            .map(|op| op.len() as i64)
+            .sum();
+        pos - leading_clip
     }
 }
 
-fn read_key(rec: &RecordBuf, barcode_tag: Option<Tag>, ancient: bool) -> Option<ReadKey> {
-    let flags = u16::from(rec.flags());
-    if (flags & FLAG_UNMAP) != 0 {
-        return None;
-    }
+fn read_key(
+    rec: &RecordBuf,
+    barcode_tag: Option<Tag>,
+    ancient: bool,
+    use_clipped: bool,
+) -> Option<ReadKey> {
+    let reverse = u16::from(rec.flags()) & FLAG_REVERSE != 0;
     let tid = rec.reference_sequence_id()? as i32;
-    let strand = if ancient {
-        0
-    } else if (flags & FLAG_REVERSE) != 0 {
-        1
-    } else {
-        0
-    };
+    let pos = rec.alignment_start()?.get() as i64;
     Some(ReadKey {
         tid,
-        pos5: unclipped_5_prime(rec),
-        strand,
+        pos5: if use_clipped {
+            pos
+        } else {
+            unclipped_5_prime(rec, pos, reverse)
+        },
+        strand: u8::from(reverse && !ancient),
         barcode: extract_barcode(rec, barcode_tag),
     })
 }
 
-fn mate_key(rec: &RecordBuf, barcode_tag: Option<Tag>, ancient: bool) -> Option<ReadKey> {
-    let flags = u16::from(rec.flags());
-    if (flags & FLAG_PAIRED) == 0 || (flags & FLAG_MUNMAP) != 0 {
-        return None;
-    }
-    let tid = rec.mate_reference_sequence_id()? as i32;
-    let pnext = rec.mate_alignment_start().map(|p| usize::from(p) as i32)?;
-    let mate_reverse = (flags & FLAG_MATE_REVERSE) != 0;
-    // Duplicate detection must key on the mate's *unclipped* 5′ end, the same
-    // coordinate we compute for the read itself in `unclipped_5_prime`. PNEXT is
-    // the mate's clipped leftmost mapped base, so soft/hard-clipped mates would
-    // otherwise be mis-grouped (two PCR copies with different clipping get
-    // different keys, or two distinct fragments collapse). The mate's CIGAR
-    // lives in the MC tag (written by `fixmate -m`); when present we reconstruct
-    // its unclipped 5′ exactly. Without MC we fall back to PNEXT and accept the
-    // approximation — run `kira-bam fixmate -m` first for samtools-grade dedup.
-    let pos5 = mate_unclipped_5_prime(pnext, mate_reverse, mate_cigar_bytes(rec).as_deref());
-    let strand = if ancient {
-        0
-    } else if mate_reverse {
-        1
-    } else {
-        0
-    };
-    Some(ReadKey {
-        tid,
-        pos5,
-        strand,
-        barcode: extract_barcode(rec, barcode_tag),
-    })
-}
-
-/// Raw bytes of the mate CIGAR (MC tag), if present.
-fn mate_cigar_bytes(rec: &RecordBuf) -> Option<Vec<u8>> {
+fn mate_cigar_bytes(rec: &RecordBuf) -> Option<&[u8]> {
     use noodles_sam::alignment::record_buf::data::field::Value;
     match rec.data().get(&Tag::MATE_CIGAR) {
-        Some(Value::String(s)) => Some(s.to_vec()),
+        Some(Value::String(s)) => Some(s.as_ref()),
         _ => None,
     }
 }
 
-/// Mate's unclipped 5′ reference coordinate, derived from PNEXT, the mate's
-/// strand, and its CIGAR (MC tag). Mirrors [`unclipped_5_prime`] for the read's
-/// own end. Falls back to the clipped PNEXT when MC is absent.
-fn mate_unclipped_5_prime(pnext: i32, mate_reverse: bool, mc: Option<&[u8]>) -> i32 {
-    match mc.and_then(parse_mate_cigar_clips) {
-        Some((leading_clip, trailing_clip, ref_span)) => {
-            if !mate_reverse {
-                pnext - leading_clip
-            } else {
-                pnext + ref_span - 1 + trailing_clip
-            }
-        }
-        None => pnext,
-    }
-}
-
-/// Parse a CIGAR string (e.g. `5S100M2S`) into
-/// `(leading_clip, trailing_clip, reference_span)`, counting both soft and hard
-/// clips at each end. Returns `None` for an empty/`*` CIGAR.
-fn parse_mate_cigar_clips(mc: &[u8]) -> Option<(i32, i32, i32)> {
-    let mut num: i64 = 0;
-    let mut leading: i32 = 0;
-    let mut trailing: i32 = 0;
-    let mut ref_span: i32 = 0;
+/// Return the leading clip, trailing clip and reference span of a mapped mate.
+fn parse_mate_cigar_clips(mc: &[u8]) -> Option<(i64, i64, i64)> {
+    let mut len = 0i64;
+    let mut leading = 0i64;
+    let mut trailing = 0i64;
+    let mut ref_span = 0i64;
     let mut seen_nonclip = false;
-    let mut saw_op = false;
+    let mut leading_soft_clip = false;
+    let mut trailing_hard_clip = false;
+    let mut pending_op = false;
+
     for &c in mc {
         if c.is_ascii_digit() {
-            num = num * 10 + (c - b'0') as i64;
-        } else {
-            let len = num as i32;
-            num = 0;
-            saw_op = true;
-            match c {
-                b'S' | b'H' => {
-                    if !seen_nonclip {
-                        leading += len;
+            pending_op = true;
+            len = len.checked_mul(10)?.checked_add(i64::from(c - b'0'))?;
+            continue;
+        }
+        if !(1..=(1 << 28) - 1).contains(&len) {
+            return None;
+        }
+        match c {
+            b'S' | b'H' => {
+                if !seen_nonclip {
+                    if leading_soft_clip && c == b'H' {
+                        return None;
                     }
-                    // Tentatively trailing; reset by the next non-clip op.
-                    trailing += len;
-                }
-                b'M' | b'D' | b'N' | b'=' | b'X' => {
-                    seen_nonclip = true;
-                    trailing = 0;
-                    ref_span += len;
-                }
-                _ => {
-                    // I / P consume no reference and aren't clips.
-                    seen_nonclip = true;
-                    trailing = 0;
+                    leading_soft_clip |= c == b'S';
+                    leading = leading.checked_add(len)?;
+                } else {
+                    if trailing_hard_clip && c == b'S' {
+                        return None;
+                    }
+                    trailing_hard_clip |= c == b'H';
+                    trailing = trailing.checked_add(len)?;
                 }
             }
+            b'M' | b'D' | b'N' | b'=' | b'X' | b'I' | b'P' => {
+                if trailing > 0 {
+                    return None;
+                }
+                seen_nonclip = true;
+                if !matches!(c, b'I' | b'P') {
+                    ref_span = ref_span.checked_add(len)?;
+                }
+            }
+            _ => return None,
         }
+        len = 0;
+        pending_op = false;
     }
-    if !saw_op {
-        None
-    } else {
-        Some((leading, trailing, ref_span))
-    }
+    (!pending_op && ref_span > 0).then_some((leading, trailing, ref_span))
 }
 
 fn base_quality_sum(rec: &RecordBuf) -> u32 {

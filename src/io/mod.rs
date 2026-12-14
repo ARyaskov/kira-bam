@@ -17,8 +17,12 @@ use noodles_sam::header::record::value::{Map, map::Program, map::program::tag as
 use crate::types::OutputFormat;
 
 mod output;
+mod records;
 use output::PendingOutput;
 pub(crate) use output::{BufferedOutput, ensure_distinct_output, output_key};
+pub use records::{
+    RecordCounts, RecordEncodeError, RecordPolicy, RecordWriter, try_encode_records_into,
+};
 
 /// Resolve a memory hint into an absolute byte budget.
 ///
@@ -445,14 +449,17 @@ struct CramSource {
 
 impl CramSource {
     fn open(reader: StreamReader, reference: Option<&Path>) -> Result<(ReaderImpl, Header)> {
+        let mut reader = cram::io::Reader::new(reader);
+        let header = reader.read_header().context("read CRAM header")?;
+        // Validation may rebuild a stale FASTA index. Open the slice repository
+        // only afterwards so it uses exactly the offsets we just checked.
+        if let Some(path) = reference {
+            crate::reference::validate_fasta_path(&header, path, "CRAM input")?;
+        }
         let repository = reference
             .map(build_fasta_repo)
             .transpose()?
             .unwrap_or_default();
-        let mut reader = cram::io::reader::Builder::default()
-            .set_reference_sequence_repository(repository.clone())
-            .build_from_reader(reader);
-        let header = reader.read_header().context("read CRAM header")?;
         let source = Self {
             reader,
             container: cram::io::reader::Container::default(),
@@ -972,6 +979,11 @@ impl BamWriter {
             OutputFormat::Cram => {
                 let mut builder = cram::io::writer::Builder::default();
                 if let Some(refpath) = reference {
+                    crate::reference::validate_fasta_path(
+                        &header,
+                        refpath.as_ref(),
+                        "CRAM output",
+                    )?;
                     let repo = build_fasta_repo(refpath.as_ref())?;
                     builder = builder.set_reference_sequence_repository(repo);
                 }
@@ -1011,19 +1023,30 @@ impl BamWriter {
         {
             self.write_header()?;
         }
-        match &mut self.inner {
-            WriterImpl::Bam(w) => w
-                .write_alignment_record(&self.header, record)
-                .context("write BAM record")?,
-            WriterImpl::BamMt(w) => w
-                .write_alignment_record(&self.header, record)
-                .context("write BAM record (mt)")?,
-            WriterImpl::Sam(w) => w
-                .write_alignment_record(&self.header, record)
-                .context("write SAM record")?,
-            WriterImpl::Cram(w) => w
-                .write_alignment_record(&self.header, record)
-                .context("write CRAM record")?,
+        let result = match &mut self.inner {
+            WriterImpl::Bam(w) => w.write_alignment_record(&self.header, record),
+            WriterImpl::BamMt(w) => w.write_alignment_record(&self.header, record),
+            WriterImpl::Sam(w) => w.write_alignment_record(&self.header, record),
+            WriterImpl::Cram(w) => w.write_alignment_record(&self.header, record),
+        };
+        if let Err(e) = result {
+            // A sink can also return InvalidInput or InvalidData. Confirm
+            // a codec rejection on an isolated sink before classifying it.
+            if matches!(
+                e.kind(),
+                io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData
+            ) && !matches!(self.inner, WriterImpl::Cram(_))
+                && records::encode_one(
+                    &mut Vec::new(),
+                    &self.header,
+                    record,
+                    matches!(self.inner, WriterImpl::Sam(_)),
+                )
+                .is_err()
+            {
+                return Err(RecordEncodeError::new(record, e).into());
+            }
+            return Err(e).context("write alignment record");
         }
         Ok(())
     }
@@ -1091,18 +1114,10 @@ impl BamWriter {
     }
 }
 
-/// Does this write failure concern the single record rather than the stream?
-/// Callers skip invalid records but must abort on a failing sink, so anything
-/// that is not explicitly record validity counts as fatal.
+/// Only a confirmed encoder rejection is a record-level error. Use
+/// `RecordWriter` for recovery so partial SAM lines never reach the sink.
 pub fn is_record_level_error(e: &anyhow::Error) -> bool {
-    e.chain()
-        .filter_map(|c| c.downcast_ref::<io::Error>())
-        .any(|e| {
-            matches!(
-                e.kind(),
-                io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData
-            )
-        })
+    e.is::<RecordEncodeError>()
 }
 
 /// Is this a closed downstream pipe (`… | head`)? Callers exit successfully.
@@ -1112,44 +1127,32 @@ pub fn is_broken_pipe(e: &anyhow::Error) -> bool {
         .any(|e| e.kind() == io::ErrorKind::BrokenPipe)
 }
 
-/// Write one record, tolerating only the record-validity failures noodles
-/// reports more strictly than samtools. Anything else — a full disk, a closed
-/// pipe, a failing sink — propagates, so a truncated output can never exit 0.
-///
-/// `skipped` accumulates the tolerated failures; pass it to [`report_skipped`]
-/// once the stream is done.
+/// Legacy explicit recovery API. New callers should use `RecordWriter`.
 pub fn write_record_tolerant(
     writer: &mut BamWriter,
     record: &RecordBuf,
-    tool: &str,
+    _tool: &str,
     skipped: &mut u64,
 ) -> Result<()> {
-    if let Err(e) = writer.write_record_buf(record) {
-        if !is_record_level_error(&e) {
-            return Err(e);
-        }
-        *skipped += 1;
-        if *skipped <= 5 {
-            eprintln!("[kira-bam {tool}] skip record: {e:#}");
-        } else if *skipped == 6 {
-            eprintln!("[kira-bam {tool}] (further skips suppressed)");
-        }
-    }
+    let mut records = RecordWriter::new(RecordPolicy::SkipInvalid);
+    records.write(writer, record)?;
+    *skipped += records.counts().rejected;
     Ok(())
 }
 
-/// Summarise the records [`write_record_tolerant`] dropped.
 pub fn report_skipped(tool: &str, skipped: u64) {
     if skipped > 0 {
         eprintln!("[kira-bam {tool}] {skipped} records skipped as invalid");
     }
 }
 
+/// Legacy recovery API. For strict encoding use [`try_encode_records_into`].
 /// Encode `records` into the raw BAM record stream consumed by
 /// [`BamWriter::write_preencoded`], returning how many records noodles rejected.
 ///
 /// Encoding targets a `Vec`, so a failure here is always record validity, never
 /// I/O — the same tolerance the record-at-a-time paths apply.
+#[must_use = "check the rejected record count before publishing the buffer"]
 pub fn encode_records_into(header: &Header, records: &[RecordBuf]) -> (Vec<u8>, u64) {
     let mut w = bam::io::Writer::from(Vec::<u8>::with_capacity(records.len() * 64));
     let mut skipped = 0u64;
@@ -1219,9 +1222,9 @@ mod finish_tests {
         assert!(!is_record_level_error(&broken));
         assert!(is_broken_pipe(&broken));
 
-        let record =
-            anyhow::Error::new(io::Error::new(io::ErrorKind::InvalidInput, "invalid CIGAR"))
-                .context("write BAM record");
+        let invalid = io::Error::new(io::ErrorKind::InvalidInput, "invalid CIGAR");
+        let record = anyhow::Error::new(RecordEncodeError::new(&RecordBuf::default(), invalid))
+            .context("write BAM record");
         assert!(is_record_level_error(&record));
         assert!(!is_broken_pipe(&record));
     }

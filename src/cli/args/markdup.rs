@@ -2,6 +2,33 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
+/// Command-line options for duplicate marking.
+#[derive(Parser, Debug)]
+pub struct MarkdupCliArgs {
+    #[command(flatten)]
+    pub args: MarkdupArgs,
+
+    /// Group pairs by clipped alignment starts and choose by name, allowing input without MC/ms.
+    #[arg(long)]
+    pub allow_approximate: bool,
+
+    /// Include QC-failed records in duplicate detection.
+    #[arg(long)]
+    pub include_fails: bool,
+}
+
+impl MarkdupCliArgs {
+    pub fn run(self) -> anyhow::Result<()> {
+        crate::markdup::run_with_policy(
+            self.args,
+            crate::markdup::MarkdupPolicy {
+                allow_approximate: self.allow_approximate,
+                include_fails: self.include_fails,
+            },
+        )
+    }
+}
+
 #[derive(Parser, Debug)]
 pub struct MarkdupArgs {
     /// Sorted input BAM file.

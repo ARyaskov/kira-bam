@@ -47,6 +47,29 @@ temp directory so its reference is long-only (`--reference`), `mpileup` takes
 `-f/--fasta-ref`, `stats` takes `-r/--reference`, and `calmd` takes it as a
 positional argument.
 
+### Record integrity
+
+Encoding failures abort the command by default. Regular output files are
+published only after a successful finish. When writing to a pipe, check the
+exit status before using any bytes already received.
+
+For recovery, `view`, `sort`, `collate`, `fixmate`, `calmd`, `reheader`,
+`addreplacerg`, `ampliconclip` and `split` accept `--skip-invalid`. This option
+skips individually rejected SAM or BAM records and prints a JSON summary
+to stderr after a successful write, for example
+`{"command":"sort","read":3,"written":2,"rejected":1,"filtered":0}`.
+Filters are counted separately. Input decoding, temporary file failures,
+CRAM container errors and output stream failures remain fatal. Recovery
+may break pairs, so inspect the counts before further analysis.
+
+Reference-aware operations compare sequence names, lengths and available
+`@SQ M5` checksums. Conflicting checksums, missing FASTA contigs and
+inconsistent lengths fail before output. A missing M5 produces a warning
+because matching names and lengths alone cannot establish identity. When
+combining inputs, `merge` and `cat` omit a checksum if a contributing
+header lacks it. `mpileup --baq` also requires identical reference order
+and stages stdin in a temporary file to validate it before invoking samtools.
+
 ### Read, filter, write
 
 ```bash
@@ -93,7 +116,8 @@ kira-bam merge   -o out.bam [-n] [-f] [-u] [-T ref.fa] [-@ N] [--no-PG] in1.bam 
 kira-bam fixmate [-r] [-m] [-c] [-u] [-@ N] [-T ref.fa] [--no-PG]
                  [--assume-query-grouped] in.namesorted.bam out.bam
 kira-bam markdup [-r] [-d INT] [-s STATS] [-S] [-u] [-@ N] [-T ref.fa]
-                 [--barcode-tag TAG] [--mode-ancient] [--no-PG] in.sorted.bam out.bam
+                 [--barcode-tag TAG] [--mode-ancient] [--include-fails] [--allow-approximate]
+                 [--no-PG] in.sorted.bam out.bam
 ```
 
 - **`sort`** — coordinate order by default, `-n` for natural qname order. `-m`
@@ -114,17 +138,28 @@ kira-bam markdup [-r] [-d INT] [-s STATS] [-S] [-u] [-@ N] [-T ref.fa]
   more RAM); `-T` is the temp directory.
 - **`merge`** — merges already-sorted inputs; `-n` for name-sorted inputs, `-f`
   overwrites an existing output.
-- **`fixmate`** — repairs mate position, mate ref, MC/MS/MQ tags and the 0x2
-  proper-pair bit; input must be queryname-sorted. `-r` drops unmapped and
-  secondary/supplementary reads, `-m` adds the MC/MS tags markdup needs, `-c`
-  recomputes the CIGAR. `--assume-query-grouped` skips the header sort-order
-  check — only correct if mates really are adjacent.
+- **`fixmate`** — updates mate coordinates and signed TLEN using the two
+  mapped 5′ boundaries. It clears an implausible proper-pair bit and preserves
+  the aligner's decision for plausible pairs. Use `-m` to populate `MC` and
+  `ms` before duplicate marking. Input must be grouped by query name.
+  `--assume-query-grouped` skips the header check when mates are adjacent.
 - **`markdup`** — flags FLAG 0x400; `-r` removes the duplicates instead. `-d`
   enables optical-duplicate detection at a pixel distance (cluster coordinates
   are parsed from Illumina read names) and reports the optical subset in the
   `-s` stats file. `--barcode-tag` groups by UMI / molecular index (e.g. `RX`),
   `--mode-ancient` collapses forward and reverse strands together for aDNA, and
   `-S` also flags the supplementary/secondary records of a duplicate template.
+
+For mapped pairs, both `markdup` and `sort --markdup` require a valid
+mate position, mate reference, `MC` and nonnegative integer `ms`. Run
+`collate`, `fixmate -m` and coordinate sort first. Keep mate metadata and
+barcodes synchronized. The streaming algorithm checks the fields on each
+record without cross-checking them against a second copy of the template.
+Use `markdup --allow-approximate` only if clipped starts and a read-name
+tie-break are acceptable. This mode ignores the mate tags for all pairs.
+QC-failed reads are excluded by default. With `markdup --include-fails`,
+passing pairs take priority over failed pairs and single reads compete
+by quality score.
 
 ### Index
 
@@ -224,7 +259,7 @@ kira-bam tview     -p chr:pos [-w INT] [-d INT] [--no-color] in.indexed.bam [ref
 kira-bam fastq        [-1 R1] [-2 R2] [-s SINGLETONS] [-0 ORPHANS] [--fasta] [-N]
                       [--collate] [-T ref.fa] [-@ N] in.bam
 kira-bam import       -o out.bam [-s SAMPLE] [-g RG_ID] [-C] [-u] [-@ N] [--no-PG] r1.fq [r2.fq]
-kira-bam calmd        [-b] [-u] [-e] [-@ N] [-o OUT] [--no-PG] in.bam ref.fa
+kira-bam calmd        [-b] [-u] [-e] [--samtools-compat] [-@ N] [-o OUT] [--no-PG] in.bam ref.fa
 kira-bam ampliconclip -b primers.bed -o out.bam [--hard-clip] [-u] [-@ N] [-T ref.fa] [--no-PG] in.bam
 ```
 
@@ -236,7 +271,10 @@ kira-bam ampliconclip -b primers.bed -o out.bam [--hard-clip] [-u] [-@ N] [-T re
   read-group ID (default `1`), `-C` parses the CASAVA suffix and pulls the
   barcode into a `BC` tag.
 - **`calmd`** — recomputes MD and NM against the reference (a positional
-  argument here, indexed with `.fai`). `-b` writes BAM. `-e` is accepted for
+  argument here, indexed with `.fai`). The default follows SAMtags. Only
+  equal A/C/G/T bases and explicit query `=` count as matches. For samtools
+  1.25 behavior, `--samtools-compat` also matches identical non-N ambiguity
+  codes such as R/R. `-b` writes BAM. `-e` is accepted for
   samtools compatibility but is currently a no-op.
 - **`ampliconclip`** — soft-clips reads at the primer boundaries in the BED;
   `--hard-clip` hard-clips instead. Input must be coordinate-sorted.
@@ -261,6 +299,18 @@ File outputs from `BamWriter::create` become visible at their destination
 after `finish()`. For embedded sorting, the in-memory API can run inside a
 caller-owned Rayon pool via `ThreadPool::install`. The CLI creates a local
 sort pool from `-@`.
+
+For paired reads with incomplete mate metadata, `sort_and_markdup_in_memory`
+can reconstruct the missing information from uniquely identified primary
+mates in the slice. An unresolved mapped mate requires complete tags.
+Use `mark_duplicates_in_memory_strict` for the CLI input contract.
+`calmd::run_with_profile` selects the ambiguity rules explicitly.
+
+Use `io::try_encode_records_into` for all-or-error batch encoding. Rejections
+return `RecordEncodeError` with the read name and underlying error. The
+legacy `encode_records_into` returns a buffer and a rejection count for
+existing callers. Check that count before publishing a batch. For explicit
+record recovery use `io::RecordWriter` with `RecordPolicy::SkipInvalid`.
 
 ## Tests
 

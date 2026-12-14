@@ -6,16 +6,30 @@ use noodles_sam::alignment::record_buf::data::field::Value;
 
 use crate::cli::CalmdArgs;
 use crate::faidx::RefCache;
-use crate::io::{BamReader, BamWriter, PgInfo, append_pg, report_skipped, write_record_tolerant};
+use crate::io::{BamReader, BamWriter, PgInfo, RecordPolicy, RecordWriter, append_pg};
+use crate::reference::ReferenceDictionary;
 use crate::types::OutputFormat;
 
+/// Rules for comparing ambiguous bases in the query and reference.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Profile {
+    #[default]
+    SamTags,
+    Samtools,
+}
+
 pub fn run(args: CalmdArgs) -> Result<()> {
+    run_with_profile(args, RecordPolicy::Strict, Profile::SamTags)
+}
+
+pub fn run_with_profile(args: CalmdArgs, policy: RecordPolicy, profile: Profile) -> Result<()> {
     // One contig at a time via the `.fai`, not the whole genome in a map.
     let mut refs = RefCache::open(&args.reference)?;
 
     let mut reader =
         BamReader::open_with_reference(&args.input, Some(&args.reference)).context("open input")?;
     let mut header = reader.header().clone();
+    ReferenceDictionary::from_headers([&header])?.validate_fasta(&mut refs, "calmd")?;
     append_pg(&mut header, &PgInfo::new("calmd", !args.no_pg))?;
 
     let fmt = if args.uncompressed {
@@ -36,32 +50,33 @@ pub fn run(args: CalmdArgs) -> Result<()> {
         .collect();
 
     let mut rec = RecordBuf::default();
-    let mut skipped = 0u64;
+    let mut records = RecordWriter::new(policy);
     let mut md = String::new();
     while reader.read_record_buf(&mut rec)? {
-        if let Some(tid) = rec.reference_sequence_id() {
-            let ref_name = ref_names.get(tid).map(String::as_str).unwrap_or("");
-            if let Some(seq) = refs.sequence(ref_name)?
-                && let Some(start) = rec.alignment_start()
-            {
-                let start = usize::from(start);
-                if let Some(nm) = compute_md_nm(&rec, seq, start, &mut md) {
-                    // samtools calmd writes exactly two tags: MD (mismatch string)
-                    // and NM (edit distance). It must NOT touch NH — that tag is the
-                    // number of reported alignments for a multi-mapper and is owned by
-                    // the aligner. The previous code wrote NH = NM, silently corrupting
-                    // multi-mapper bookkeeping for any downstream RNA-seq tool.
-                    rec.data_mut()
-                        .insert(Tag::MISMATCHED_POSITIONS, Value::String(md.clone().into()));
-                    rec.data_mut()
-                        .insert(Tag::EDIT_DISTANCE, Value::Int32(nm as i32));
-                }
-            }
+        // Records without a sequence cannot be rescored, including secondary
+        // and supplementary alignments whose bases were omitted.
+        if !rec.flags().is_unmapped() && !rec.sequence().as_ref().is_empty() {
+            let (tid, start) = rec
+                .reference_sequence_id()
+                .zip(rec.alignment_start())
+                .with_context(|| format!("mapped read {:?} lacks RNAME or POS", rec.name()))?;
+            let ref_name = ref_names
+                .get(tid)
+                .context("invalid reference sequence ID")?;
+            let seq = refs
+                .sequence(ref_name)?
+                .with_context(|| format!("@SQ {ref_name}: missing from reference FASTA"))?;
+            let nm = compute_md_nm(&rec, seq, usize::from(start), profile, &mut md)
+                .with_context(|| format!("cannot compute MD/NM for {:?} at {ref_name}:{start}: CIGAR is inconsistent with SEQ or reference", rec.name()))?;
+            // NH is independent of the edit distance and belongs to the aligner.
+            rec.data_mut()
+                .insert(Tag::MISMATCHED_POSITIONS, Value::String(md.clone().into()));
+            rec.data_mut().insert(Tag::EDIT_DISTANCE, Value::from(nm));
         }
-        write_record_tolerant(&mut writer, &rec, "calmd", &mut skipped)?;
+        records.write(&mut writer, &rec)?;
     }
     writer.finish()?;
-    report_skipped("calmd", skipped);
+    records.report("calmd");
     Ok(())
 }
 
@@ -71,13 +86,11 @@ fn compute_md_nm(
     rec: &RecordBuf,
     refseq: &[u8],
     ref_start_1: usize,
+    profile: Profile,
     md: &mut String,
 ) -> Option<u32> {
     use std::fmt::Write;
     let seq = rec.sequence().as_ref();
-    if seq.is_empty() {
-        return None;
-    }
     md.clear();
     let mut nm: u32 = 0;
     let mut read_idx: usize = 0;
@@ -93,7 +106,7 @@ fn compute_md_nm(
                     }
                     let rb = refseq[ref_idx].to_ascii_uppercase();
                     let qb = seq[read_idx].to_ascii_uppercase();
-                    if rb == qb {
+                    if bases_match(rb, qb, profile) {
                         run_match += 1;
                     } else {
                         write!(md, "{run_match}").ok()?;
@@ -132,6 +145,33 @@ fn compute_md_nm(
             Kind::HardClip | Kind::Pad => {}
         }
     }
+    if ref_idx > refseq.len() || (!rec.cigar().as_ref().is_empty() && read_idx != seq.len()) {
+        return None;
+    }
     write!(md, "{run_match}").ok()?;
     Some(nm)
+}
+
+fn bases_match(reference: u8, query: u8, profile: Profile) -> bool {
+    if query == b'=' {
+        return true;
+    }
+    if profile == Profile::Samtools {
+        let reference = htslib_base(reference);
+        return reference != b'N' && reference == htslib_base(query);
+    }
+    reference == query && matches!(query, b'A' | b'C' | b'G' | b'T')
+}
+
+// samtools 1.25 compares the packed BAM base codes, excluding N.
+fn htslib_base(base: u8) -> u8 {
+    match base {
+        b'0' => b'A',
+        b'1' => b'C',
+        b'2' => b'G',
+        b'3' | b'U' => b'T',
+        b'A' | b'C' | b'M' | b'G' | b'R' | b'S' | b'V' | b'T' | b'W' | b'Y' | b'H' | b'K'
+        | b'D' | b'B' => base,
+        _ => b'N',
+    }
 }

@@ -17,8 +17,7 @@ use rustc_hash::FxHasher;
 
 use crate::cli::CollateArgs;
 use crate::io::{
-    BamReader, BamWriter, PgInfo, append_pg, report_skipped, resolve_memory_hint,
-    write_record_tolerant,
+    BamReader, BamWriter, PgInfo, RecordPolicy, RecordWriter, append_pg, resolve_memory_hint,
 };
 use crate::sort::{approx_heap_size, group_file};
 use crate::types::{OutputFormat, set_header_order};
@@ -31,6 +30,10 @@ const AUTO_MEMORY_DEN: u32 = 4;
 pub(crate) type Buckets = HashMap<Vec<u8>, Vec<RecordBuf>, BuildHasherDefault<FxHasher>>;
 
 pub fn run(args: CollateArgs) -> Result<()> {
+    run_with_policy(args, RecordPolicy::Strict)
+}
+
+pub fn run_with_policy(args: CollateArgs, policy: RecordPolicy) -> Result<()> {
     let mut reader = BamReader::open_with_reference(&args.input, args.reference.as_deref())
         .context("open input")?;
     let mut header = reader.header().clone();
@@ -54,16 +57,19 @@ pub fn run(args: CollateArgs) -> Result<()> {
     let mut buffered_bytes = 0usize;
     let mut spill: Option<NameBuckets> = None;
     let mut rec = RecordBuf::default();
-    let mut total = 0u64;
+    let mut records = RecordWriter::new(policy);
 
     while reader.read_record_buf(&mut rec)? {
         if args.fast {
             let f = u16::from(rec.flags());
             if (f & (0x100 | 0x800)) != 0 {
+                records.filtered();
                 continue;
             }
         }
-        total += 1;
+        if !records.accept_for_sorting(&header, &rec, OutputFormat::Bam)? {
+            continue;
+        }
 
         if let Some(s) = spill.as_mut() {
             s.push(&rec)?;
@@ -89,23 +95,21 @@ pub fn run(args: CollateArgs) -> Result<()> {
 
     let mut writer = BamWriter::create(Some(&out_path), header.clone(), OutputFormat::Bam)?;
     writer.write_header()?;
-    let mut skipped = 0u64;
 
     match spill {
         None => {
             for (_, recs) in buffered.drain() {
                 for r in &recs {
-                    write_record_tolerant(&mut writer, r, "collate", &mut skipped)?;
+                    writer.write_record_buf(r)?;
                 }
             }
         }
-        Some(s) => s.for_each_record(budget, |record, _| {
-            write_record_tolerant(&mut writer, &record, "collate", &mut skipped)
-        })?,
+        Some(s) => s.for_each_record(budget, |record, _| writer.write_record_buf(&record))?,
     }
 
     writer.finish()?;
-    report_skipped("collate", skipped);
+    records.report("collate");
+    let total = records.counts().written;
     eprintln!(
         "[kira-bam collate] wrote {total} records to {}",
         out_path.display()

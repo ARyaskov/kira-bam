@@ -18,7 +18,7 @@ pub fn run(args: DictArgs) -> Result<()> {
         let record = result.context("read FASTA record")?;
         let name = std::str::from_utf8(record.name()).context("non-UTF8 ref name")?;
         let seq = record.sequence().as_ref();
-        let len = seq.len();
+        let len = seq.iter().filter(|base| base.is_ascii_graphic()).count();
         let m5 = md5_of(seq);
         write!(out, "@SQ\tSN:{name}\tLN:{len}\tM5:{m5}")?;
         if let Some(a) = &args.assembly {
@@ -35,11 +35,9 @@ pub fn run(args: DictArgs) -> Result<()> {
     out.finish()
 }
 
-/// Minimal MD5 of the uppercased reference sequence. We hand-roll to avoid pulling
-/// a crypto crate just for this one tag — md5 is fine here, it's not security-critical.
-fn md5_of(seq: &[u8]) -> String {
-    let upper: Vec<u8> = seq.iter().map(|&b| b.to_ascii_uppercase()).collect();
-    let digest = md5_simple(&upper);
+/// SAM M5 hashes uppercase printable ASCII, ignoring spaces and line endings.
+pub(crate) fn md5_of(seq: &[u8]) -> String {
+    let digest = md5_reference(seq);
     hex_lower(&digest)
 }
 
@@ -53,7 +51,7 @@ fn hex_lower(bytes: &[u8]) -> String {
 }
 
 // --- Tiny MD5 (RFC 1321) implementation. Vetted enough for SAM M5 tag. ---
-fn md5_simple(input: &[u8]) -> [u8; 16] {
+fn md5_reference(input: &[u8]) -> [u8; 16] {
     let s = [
         7u32, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20,
         5, 9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6,
@@ -130,15 +128,7 @@ fn md5_simple(input: &[u8]) -> [u8; 16] {
     let mut c0: u32 = 0x98badcfe;
     let mut d0: u32 = 0x10325476;
 
-    let bit_len = (input.len() as u64).wrapping_mul(8);
-    let mut padded = input.to_vec();
-    padded.push(0x80);
-    while padded.len() % 64 != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&bit_len.to_le_bytes());
-
-    for chunk in padded.chunks(64) {
+    let mut process_block = |chunk: &[u8; 64]| {
         let mut m = [0u32; 16];
         for i in 0..16 {
             m[i] = u32::from_le_bytes([
@@ -177,7 +167,29 @@ fn md5_simple(input: &[u8]) -> [u8; 16] {
         b0 = b0.wrapping_add(b);
         c0 = c0.wrapping_add(c);
         d0 = d0.wrapping_add(d);
+    };
+
+    let mut block = [0; 64];
+    let mut used = 0;
+    let mut length = 0u64;
+    for base in input.iter().filter(|base| base.is_ascii_graphic()) {
+        block[used] = base.to_ascii_uppercase();
+        used += 1;
+        length += 1;
+        if used == block.len() {
+            process_block(&block);
+            used = 0;
+        }
     }
+    block[used..].fill(0);
+    block[used] = 0x80;
+    if used >= 56 {
+        process_block(&block);
+        block.fill(0);
+    }
+    block[56..].copy_from_slice(&length.wrapping_mul(8).to_le_bytes());
+    process_block(&block);
+
     let mut out = [0u8; 16];
     out[..4].copy_from_slice(&a0.to_le_bytes());
     out[4..8].copy_from_slice(&b0.to_le_bytes());

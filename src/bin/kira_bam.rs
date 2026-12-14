@@ -5,13 +5,12 @@ use std::process::ExitCode;
 use kira_bam::cli::{
     AddReplaceRgArgs, AmpliconclipArgs, AmpliconstatsArgs, BedcovArgs, CalmdArgs, CatArgs,
     CollateArgs, ConsensusArgs, CoverageArgs, DepthArgs, DictArgs, FaidxArgs, FastqArgs,
-    FixmateArgs, FlagstatArgs, FqidxArgs, HeadArgs, IdxstatsArgs, ImportArgs, IndexArgs,
-    MarkdupArgs, MergeArgs, MpileupArgs, QuickcheckArgs, ReheaderArgs, SamplesArgs, SortArgs,
-    SplitArgs, StatsArgs, TviewArgs, ViewArgs, cmd_addreplacerg, cmd_ampliconclip,
-    cmd_ampliconstats, cmd_bedcov, cmd_calmd, cmd_cat, cmd_collate, cmd_consensus, cmd_coverage,
-    cmd_depth, cmd_dict, cmd_faidx, cmd_fastq, cmd_fixmate, cmd_flagstat, cmd_fqidx, cmd_head,
-    cmd_idxstats, cmd_import, cmd_index, cmd_markdup, cmd_merge, cmd_mpileup, cmd_quickcheck,
-    cmd_reheader, cmd_samples, cmd_sort, cmd_split, cmd_stats, cmd_tview, cmd_view,
+    FixmateArgs, FlagstatArgs, FqidxArgs, HeadArgs, IdxstatsArgs, ImportArgs, IndexArgs, MergeArgs,
+    MpileupArgs, QuickcheckArgs, ReheaderArgs, SamplesArgs, SortArgs, SplitArgs, StatsArgs,
+    TviewArgs, ViewArgs, cmd_ampliconstats, cmd_bedcov, cmd_cat, cmd_consensus, cmd_coverage,
+    cmd_depth, cmd_dict, cmd_faidx, cmd_fastq, cmd_flagstat, cmd_fqidx, cmd_head, cmd_idxstats,
+    cmd_import, cmd_index, cmd_merge, cmd_mpileup, cmd_quickcheck, cmd_samples, cmd_stats,
+    cmd_tview,
 };
 
 #[derive(Parser)]
@@ -26,36 +25,66 @@ struct Cli {
     command: Commands,
 }
 
+#[derive(clap::Args)]
+struct EncodeArgs<T: clap::Args> {
+    #[command(flatten)]
+    args: T,
+    /// Skip invalid records at encoding and print JSON counters to stderr.
+    /// Input parsing and stream errors remain fatal.
+    #[arg(long)]
+    skip_invalid: bool,
+}
+
+impl<T: clap::Args> EncodeArgs<T> {
+    fn run(self, run: impl FnOnce(T, kira_bam::io::RecordPolicy) -> Result<()>) -> Result<()> {
+        use kira_bam::io::RecordPolicy;
+        run(
+            self.args,
+            if self.skip_invalid {
+                RecordPolicy::SkipInvalid
+            } else {
+                RecordPolicy::Strict
+            },
+        )
+    }
+}
+
 #[derive(Subcommand)]
 enum Commands {
-    View(ViewArgs),
+    View(EncodeArgs<ViewArgs>),
     Flagstat(FlagstatArgs),
-    Sort(SortArgs),
+    Sort(EncodeArgs<SortArgs>),
     Index(IndexArgs),
     Merge(MergeArgs),
-    Markdup(MarkdupArgs),
-    Fixmate(FixmateArgs),
+    Markdup(kira_bam::cli::args::markdup::MarkdupCliArgs),
+    Fixmate(EncodeArgs<FixmateArgs>),
     Idxstats(IdxstatsArgs),
     Quickcheck(QuickcheckArgs),
     Depth(DepthArgs),
     Coverage(CoverageArgs),
     Stats(StatsArgs),
     Fastq(FastqArgs),
-    Calmd(CalmdArgs),
+    Calmd {
+        #[command(flatten)]
+        encoding: EncodeArgs<CalmdArgs>,
+        /// Match samtools calmd's treatment of equal non-N ambiguity codes instead of counting them as mismatches.
+        #[arg(long = "samtools-compat")]
+        samtools_compat: bool,
+    },
     Head(HeadArgs),
     Cat(CatArgs),
-    Reheader(ReheaderArgs),
+    Reheader(EncodeArgs<ReheaderArgs>),
     Dict(DictArgs),
-    Split(SplitArgs),
-    Addreplacerg(AddReplaceRgArgs),
-    Collate(CollateArgs),
+    Split(EncodeArgs<SplitArgs>),
+    Addreplacerg(EncodeArgs<AddReplaceRgArgs>),
+    Collate(EncodeArgs<CollateArgs>),
     Bedcov(BedcovArgs),
     Samples(SamplesArgs),
     Consensus(ConsensusArgs),
     Mpileup(MpileupArgs),
     Faidx(FaidxArgs),
     Fqidx(FqidxArgs),
-    Ampliconclip(AmpliconclipArgs),
+    Ampliconclip(EncodeArgs<AmpliconclipArgs>),
     Ampliconstats(AmpliconstatsArgs),
     Import(ImportArgs),
     Tview(TviewArgs),
@@ -104,34 +133,44 @@ fn main() -> Result<ExitCode> {
 
 fn dispatch(command: Commands) -> Result<()> {
     match command {
-        Commands::View(a) => cmd_view(a),
+        Commands::View(a) => a.run(kira_bam::view::run_with_policy),
         Commands::Flagstat(a) => cmd_flagstat(a),
-        Commands::Sort(a) => cmd_sort(a),
+        Commands::Sort(a) => a.run(kira_bam::sort::run_with_policy),
         Commands::Index(a) => cmd_index(a),
         Commands::Merge(a) => cmd_merge(a),
-        Commands::Markdup(a) => cmd_markdup(a),
-        Commands::Fixmate(a) => cmd_fixmate(a),
+        Commands::Markdup(a) => a.run(),
+        Commands::Fixmate(a) => a.run(kira_bam::fixmate::run_with_policy),
         Commands::Idxstats(a) => cmd_idxstats(a),
         Commands::Quickcheck(a) => cmd_quickcheck(a),
         Commands::Depth(a) => cmd_depth(a),
         Commands::Coverage(a) => cmd_coverage(a),
         Commands::Stats(a) => cmd_stats(a),
         Commands::Fastq(a) => cmd_fastq(a),
-        Commands::Calmd(a) => cmd_calmd(a),
+        Commands::Calmd {
+            encoding,
+            samtools_compat,
+        } => encoding.run(|args, policy| {
+            let profile = if samtools_compat {
+                kira_bam::calmd::Profile::Samtools
+            } else {
+                kira_bam::calmd::Profile::SamTags
+            };
+            kira_bam::calmd::run_with_profile(args, policy, profile)
+        }),
         Commands::Head(a) => cmd_head(a),
         Commands::Cat(a) => cmd_cat(a),
-        Commands::Reheader(a) => cmd_reheader(a),
+        Commands::Reheader(a) => a.run(kira_bam::reheader::run_with_policy),
         Commands::Dict(a) => cmd_dict(a),
-        Commands::Split(a) => cmd_split(a),
-        Commands::Addreplacerg(a) => cmd_addreplacerg(a),
-        Commands::Collate(a) => cmd_collate(a),
+        Commands::Split(a) => a.run(kira_bam::split::run_with_policy),
+        Commands::Addreplacerg(a) => a.run(kira_bam::addreplacerg::run_with_policy),
+        Commands::Collate(a) => a.run(kira_bam::collate::run_with_policy),
         Commands::Bedcov(a) => cmd_bedcov(a),
         Commands::Samples(a) => cmd_samples(a),
         Commands::Consensus(a) => cmd_consensus(a),
         Commands::Mpileup(a) => cmd_mpileup(a),
         Commands::Faidx(a) => cmd_faidx(a),
         Commands::Fqidx(a) => cmd_fqidx(a),
-        Commands::Ampliconclip(a) => cmd_ampliconclip(a),
+        Commands::Ampliconclip(a) => a.run(kira_bam::ampliconclip::run_with_policy),
         Commands::Ampliconstats(a) => cmd_ampliconstats(a),
         Commands::Import(a) => cmd_import(a),
         Commands::Tview(a) => cmd_tview(a),

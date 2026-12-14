@@ -5,7 +5,8 @@ use noodles_sam::alignment::RecordBuf;
 
 use crate::cli::ViewArgs;
 use crate::io::{
-    BamReader, BamWriter, PgInfo, RecordSummary, WriteOptions, append_pg, is_record_level_error,
+    BamReader, BamWriter, PgInfo, RecordPolicy, RecordSummary, RecordWriter, WriteOptions,
+    append_pg,
 };
 use crate::types::OutputFormat;
 
@@ -17,7 +18,12 @@ fn compression_workers(threads: usize) -> usize {
     threads.saturating_sub(1).clamp(1, 8)
 }
 
-pub fn run(mut args: ViewArgs) -> Result<()> {
+pub fn run(args: ViewArgs) -> Result<()> {
+    run_with_policy(args, RecordPolicy::Strict)
+}
+
+pub fn run_with_policy(mut args: ViewArgs, policy: RecordPolicy) -> Result<()> {
+    let mut records = RecordWriter::new(policy);
     let fmt = resolve_fmt(&args);
     let opts = WriteOptions {
         compression_workers: compression_workers(args.threads),
@@ -34,9 +40,9 @@ pub fn run(mut args: ViewArgs) -> Result<()> {
         None
     };
     if args.regions.is_empty() {
-        return run_streaming(args, fmt, opts);
+        return run_streaming(args, fmt, opts, &mut records);
     }
-    run_regions(args, fmt, opts, index.as_deref())
+    run_regions(args, fmt, opts, index.as_deref(), &mut records)
 }
 
 fn resolve_fmt(args: &ViewArgs) -> OutputFormat {
@@ -56,7 +62,12 @@ fn resolve_fmt(args: &ViewArgs) -> OutputFormat {
     }
 }
 
-fn run_streaming(args: ViewArgs, fmt: OutputFormat, opts: WriteOptions) -> Result<()> {
+fn run_streaming(
+    args: ViewArgs,
+    fmt: OutputFormat,
+    opts: WriteOptions,
+    records: &mut RecordWriter,
+) -> Result<()> {
     let mut reader = BamReader::open_with_reference(&args.input, args.reference.as_deref())
         .context("open input")?;
     let mut header = reader.header().clone();
@@ -90,37 +101,19 @@ fn run_streaming(args: ViewArgs, fmt: OutputFormat, opts: WriteOptions) -> Resul
     }
 
     let mut rec = crate::io::Record::default();
-    let mut skipped: u64 = 0;
     while reader.read_record_buf(&mut rec)? {
         if !pass_filters(&rec, &args, &exclude) {
+            records.filtered();
             continue;
         }
         if args.drop_tags {
             rec.data_mut().clear();
         }
-        // noodles is stricter than samtools on record validity; skip those, but
-        // let a failing output stream through.
-        if let Err(e) = writer.write_record_buf(&rec) {
-            if !is_record_level_error(&e) {
-                return Err(e);
-            }
-            skipped += 1;
-            if skipped <= 5 {
-                eprintln!("[kira-bam] skip record: {e:#}");
-            } else if skipped == 6 {
-                eprintln!("[kira-bam] (further skips suppressed)");
-            }
-        }
+        records.write(&mut writer, &rec)?;
     }
     writer.finish()?;
-    report_skipped(skipped);
+    records.report("view");
     Ok(())
-}
-
-fn report_skipped(skipped: u64) {
-    if skipped > 0 {
-        eprintln!("[kira-bam] {skipped} records skipped as invalid");
-    }
 }
 
 fn run_regions(
@@ -128,6 +121,7 @@ fn run_regions(
     fmt: OutputFormat,
     opts: WriteOptions,
     index: Option<&std::path::Path>,
+    records: &mut RecordWriter,
 ) -> Result<()> {
     anyhow::ensure!(
         args.input != std::path::Path::new("-"),
@@ -185,28 +179,22 @@ fn run_regions(
         return Ok(());
     }
 
-    let mut skipped: u64 = 0;
-    let mut emit = |buf: &mut RecordBuf, skipped: &mut u64| -> Result<()> {
+    let mut emit = |buf: &mut RecordBuf| -> Result<()> {
         if !pass_filters(buf, &args, &exclude) {
+            records.filtered();
             return Ok(());
         }
         if args.drop_tags {
             buf.data_mut().clear();
         }
-        if let Err(e) = writer.write_record_buf(buf) {
-            if !is_record_level_error(&e) {
-                return Err(e);
-            }
-            *skipped += 1;
-        }
-        Ok(())
+        records.write(&mut writer, buf)
     };
     for spec in &args.regions {
         if spec == "*" {
             for rec_result in idx_reader.query_unmapped().context("query unmapped")? {
                 let rec = rec_result.context("read unmapped record")?;
                 let mut buf = RecordBuf::try_from_alignment_record(&header, &rec)?;
-                emit(&mut buf, &mut skipped)?;
+                emit(&mut buf)?;
             }
         } else {
             let region: Region = spec
@@ -218,12 +206,12 @@ fn run_regions(
             for rec_result in query.records() {
                 let rec = rec_result.context("read region record")?;
                 let mut buf = RecordBuf::try_from_alignment_record(&header, &rec)?;
-                emit(&mut buf, &mut skipped)?;
+                emit(&mut buf)?;
             }
         }
     }
     writer.finish()?;
-    report_skipped(skipped);
+    records.report("view");
     Ok(())
 }
 

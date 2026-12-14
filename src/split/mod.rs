@@ -9,8 +9,7 @@ use rustc_hash::FxHasher;
 
 use crate::cli::SplitArgs;
 use crate::io::{
-    BamReader, BamWriter, PgInfo, append_pg, ensure_distinct_output, report_skipped,
-    write_record_tolerant,
+    BamReader, BamWriter, PgInfo, RecordPolicy, RecordWriter, append_pg, ensure_distinct_output,
 };
 use crate::types::OutputFormat;
 
@@ -51,6 +50,10 @@ impl SplitKey {
 }
 
 pub fn run(args: SplitArgs) -> Result<()> {
+    run_with_policy(args, RecordPolicy::Strict)
+}
+
+pub fn run_with_policy(args: SplitArgs, policy: RecordPolicy) -> Result<()> {
     if args.tag.len() != 2 {
         anyhow::bail!("tag must be 2 chars");
     }
@@ -71,7 +74,7 @@ pub fn run(args: SplitArgs) -> Result<()> {
     let mut destinations = HashSet::new();
 
     let mut rec = RecordBuf::default();
-    let mut skipped = 0u64;
+    let mut records = RecordWriter::new(policy);
     while reader.read_record_buf(&mut rec)? {
         let key = SplitKey::from_value(rec.data().get(&tag))
             .with_context(|| format!("split on tag {}", args.tag))?;
@@ -112,12 +115,12 @@ pub fn run(args: SplitArgs) -> Result<()> {
             w.write_header()?;
             writers.entry(key).or_insert(w)
         };
-        write_record_tolerant(writer, &rec, "split", &mut skipped)?;
+        records.write(writer, &rec)?;
     }
     for (_, w) in writers {
         w.finish()?;
     }
-    report_skipped("split", skipped);
+    records.report("split");
     Ok(())
 }
 

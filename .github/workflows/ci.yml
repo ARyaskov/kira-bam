@@ -86,4 +86,7 @@ jobs:
       - name: Test (golden, byte-compat)
         env:
           KIRA_BAM_SAMTOOLS: /usr/bin/samtools
-        run: cargo test --locked --test golden --test mpileup_markup --test dedup_pipeline -- --nocapture
+        run: >-
+          cargo test --locked --test golden --test mpileup_markup --test dedup_pipeline
+          --test fixmate_fields --test markdup_strict --test reference_concordance
+          --test record_policy -- --nocapture

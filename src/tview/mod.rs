@@ -48,7 +48,20 @@ pub fn run(args: TviewArgs) -> Result<()> {
         None => None,
     };
     let ref_seq = match &mut refs {
-        Some(cache) => cache.sequence(&chrom)?,
+        Some(cache) => {
+            // Validate the displayed contig without hashing unrelated chromosomes.
+            let mut selected = noodles_sam::Header::default();
+            let (name, seq) = header
+                .reference_sequences()
+                .get_key_value(chrom.as_bytes())
+                .context("reference missing from BAM header")?;
+            selected
+                .reference_sequences_mut()
+                .insert(name.clone(), seq.clone());
+            crate::reference::ReferenceDictionary::from_headers([&selected])?
+                .validate_fasta(cache, "tview")?;
+            cache.sequence(&chrom)?
+        }
         None => None,
     };
 

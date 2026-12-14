@@ -6,12 +6,15 @@ use noodles_sam::alignment::RecordBuf;
 
 use crate::cli::ReheaderArgs;
 use crate::io::{
-    BamReader, BamWriter, PgInfo, append_pg, ensure_distinct_output, report_skipped,
-    write_record_tolerant,
+    BamReader, BamWriter, PgInfo, RecordPolicy, RecordWriter, append_pg, ensure_distinct_output,
 };
 use crate::types::OutputFormat;
 
 pub fn run(args: ReheaderArgs) -> Result<()> {
+    run_with_policy(args, RecordPolicy::Strict)
+}
+
+pub fn run_with_policy(args: ReheaderArgs, policy: RecordPolicy) -> Result<()> {
     if args.output != std::path::Path::new("-") {
         ensure_distinct_output(&args.input, &args.output)?;
         ensure_distinct_output(&args.header, &args.output)?;
@@ -34,6 +37,16 @@ pub fn run(args: ReheaderArgs) -> Result<()> {
             );
         }
     }
+    // Positional renames retain the original sequence identity. Compare
+    // lengths and digests at each shared ID under the replacement names.
+    let mut aligned = Header::default();
+    for ((_, old), name) in old_references.iter().zip(new_references.keys()) {
+        aligned
+            .reference_sequences_mut()
+            .insert(name.clone(), old.clone());
+    }
+    let dictionary = crate::reference::ReferenceDictionary::from_headers([&aligned, &new_header])?;
+    dictionary.warn_unverified("reheader");
     if old_references.len() != new_references.len() {
         eprintln!(
             "[kira-bam reheader] warning: @SQ count differs (old {}, new {}). Records still reference old IDs.",
@@ -45,11 +58,11 @@ pub fn run(args: ReheaderArgs) -> Result<()> {
     let mut writer = BamWriter::create(Some(&args.output), new_header, OutputFormat::Bam)?;
     writer.write_header()?;
     let mut rec = RecordBuf::default();
-    let mut skipped = 0u64;
+    let mut records = RecordWriter::new(policy);
     while reader.read_record_buf(&mut rec)? {
-        write_record_tolerant(&mut writer, &rec, "reheader", &mut skipped)?;
+        records.write(&mut writer, &rec)?;
     }
     writer.finish()?;
-    report_skipped("reheader", skipped);
+    records.report("reheader");
     Ok(())
 }

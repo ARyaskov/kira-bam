@@ -9,7 +9,7 @@ use noodles_sam::alignment::record_buf::Cigar;
 use rustc_hash::FxHasher;
 
 use crate::cli::AmpliconclipArgs;
-use crate::io::{BamReader, BamWriter, PgInfo, append_pg, report_skipped, write_record_tolerant};
+use crate::io::{BamReader, BamWriter, PgInfo, RecordPolicy, RecordWriter, append_pg};
 use crate::types::{OutputFormat, set_header_order};
 
 #[derive(Debug, Clone, Copy)]
@@ -19,6 +19,10 @@ struct Iv {
 }
 
 pub fn run(args: AmpliconclipArgs) -> Result<()> {
+    run_with_policy(args, RecordPolicy::Strict)
+}
+
+pub fn run_with_policy(args: AmpliconclipArgs, policy: RecordPolicy) -> Result<()> {
     let intervals = read_bed(&args.bed)?;
 
     let mut reader = BamReader::open_with_reference(&args.input, args.reference.as_deref())
@@ -43,7 +47,7 @@ pub fn run(args: AmpliconclipArgs) -> Result<()> {
         .collect();
 
     let mut rec = RecordBuf::default();
-    let mut skipped = 0u64;
+    let mut records = RecordWriter::new(policy);
     while reader.read_record_buf(&mut rec)? {
         if let Some(tid) = rec.reference_sequence_id() {
             let ref_name = ref_names.get(tid).map(String::as_str).unwrap_or("");
@@ -51,10 +55,10 @@ pub fn run(args: AmpliconclipArgs) -> Result<()> {
                 clip_record(&mut rec, ivs, args.hard_clip);
             }
         }
-        write_record_tolerant(&mut writer, &rec, "ampliconclip", &mut skipped)?;
+        records.write(&mut writer, &rec)?;
     }
     writer.finish()?;
-    report_skipped("ampliconclip", skipped);
+    records.report("ampliconclip");
     Ok(())
 }
 

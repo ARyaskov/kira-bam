@@ -10,6 +10,7 @@ use crate::io::BufferedOutput;
 use crate::io::{BamReader, RecordSource, indexed::IndexedInput};
 use crate::merge::{build_tid_maps, is_sorted_compatible, merge_headers};
 use crate::pileup::{ObsKind, PileupIter, PileupObs};
+use crate::reference::ReferenceDictionary;
 use crate::sort::SortKind;
 use noodles_sam::Header;
 
@@ -28,10 +29,10 @@ pub fn run(args: MpileupArgs) -> Result<()> {
     let input_headers: Vec<Header> = readers.iter().map(|r| r.header().clone()).collect();
 
     // One shared @SQ dictionary = the union across inputs, in first-seen order
-    // (length conflicts error), so every column is keyed by a common tid. The
+    // (length or M5 conflicts error), so every column is keyed by a common tid. The
     // pileup only needs that dictionary, not the read-group/program merging the
     // helper also does.
-    let (union_header, _) = merge_headers(
+    let (union_header, _, dictionary) = merge_headers(
         input_headers.iter().collect::<Vec<_>>(),
         SortKind::Coordinate,
     )?;
@@ -58,8 +59,17 @@ pub fn run(args: MpileupArgs) -> Result<()> {
     // Indexed, one contig cached at a time — a whole-genome FASTA no longer
     // has to fit in RAM to call a pileup.
     let mut refs = match &args.reference {
-        Some(p) => Some(RefCache::open(p)?),
-        None => None,
+        Some(path) => {
+            let mut fasta = RefCache::open(path)?;
+            dictionary.validate_fasta(&mut fasta, "mpileup")?;
+            Some(fasta)
+        }
+        None => {
+            if input_headers.len() > 1 {
+                dictionary.warn_unverified("mpileup");
+            }
+            None
+        }
     };
     // Contig names and lengths resolved once; the region parser validates
     // against the lengths.
@@ -224,6 +234,7 @@ pub fn run(args: MpileupArgs) -> Result<()> {
 }
 
 fn run_with_baq(args: &MpileupArgs) -> Result<()> {
+    use std::io::{copy, stdin};
     use std::process::{Command, Stdio};
 
     let reference = args
@@ -241,6 +252,43 @@ fn run_with_baq(args: &MpileupArgs) -> Result<()> {
             }
         }
     }
+    // The reference preflight and samtools both need to open the alignment.
+    // Spool only stdin here, leaving normal file inputs as they are.
+    let mut staged_input = None;
+    let mut inputs = args.inputs.clone();
+    for input in &mut inputs {
+        if input != Path::new("-") {
+            continue;
+        }
+        anyhow::ensure!(staged_input.is_none(), "only one stdin input is supported");
+        let mut file = tempfile::NamedTempFile::new()?;
+        copy(&mut stdin().lock(), file.as_file_mut()).context("stage mpileup stdin for BAQ")?;
+        file.as_file_mut().flush()?;
+        *input = file.path().to_owned();
+        staged_input = Some(file);
+    }
+    let headers = inputs
+        .iter()
+        .map(|path| {
+            BamReader::open_with_reference(path, Some(reference))
+                .with_context(|| format!("open {}", path.display()))
+                .map(|reader| reader.header().clone())
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let first = headers.first().context("mpileup requires an input")?;
+    let dictionary = ReferenceDictionary::from_headers(&headers)?;
+    for header in &headers[1..] {
+        // The delegated samtools command combines samples by numeric TID.
+        anyhow::ensure!(
+            header
+                .reference_sequences()
+                .keys()
+                .eq(first.reference_sequences().keys()),
+            "mpileup --baq requires identical @SQ names in the same order across inputs"
+        );
+    }
+    dictionary.validate_fasta_path(reference, "mpileup")?;
+
     let program = std::env::var_os("KIRA_BAM_SAMTOOLS").unwrap_or_else(|| "samtools".into());
     let mut command = Command::new(program);
     command
@@ -262,21 +310,11 @@ fn run_with_baq(args: &MpileupArgs) -> Result<()> {
     let mut regions_file = None;
     if !args.regions.is_empty() {
         let mut bed = tempfile::NamedTempFile::new()?;
-        let mut refs = Vec::new();
-        for input in &args.inputs {
-            anyhow::ensure!(
-                input != Path::new("-"),
-                "BAQ with regions requires file inputs"
-            );
-            let reader = BamReader::open_with_reference(input, Some(reference))?;
-            refs.extend(
-                reader
-                    .header()
-                    .reference_sequences()
-                    .iter()
-                    .map(|(name, sq)| (name.to_string(), usize::from(sq.length()))),
-            );
-        }
+        let refs: Vec<_> = first
+            .reference_sequences()
+            .iter()
+            .map(|(name, sq)| (name.to_string(), usize::from(sq.length())))
+            .collect();
         for spec in &args.regions {
             let (tid, start, end) = crate::depth::resolve_region(spec, &refs)?;
             writeln!(bed, "{}\t{}\t{end}", refs[tid].0, start - 1)?;
@@ -288,7 +326,7 @@ fn run_with_baq(args: &MpileupArgs) -> Result<()> {
     let mut output = BufferedOutput::create(args.output.as_deref())?;
     let mut child = command
         .arg("--")
-        .args(&args.inputs)
+        .args(&inputs)
         .stdout(Stdio::piped())
         .spawn()
         .context("start samtools mpileup for BAQ")?;
@@ -304,6 +342,7 @@ fn run_with_baq(args: &MpileupArgs) -> Result<()> {
     copy.context("copy samtools output")?;
     anyhow::ensure!(status.success(), "samtools mpileup failed with {status}");
     drop(regions_file);
+    drop(staged_input);
     output.finish()
 }
 
@@ -1101,10 +1140,13 @@ mod tests {
     /// A reference FASTA with C at 1-based position 12, the base the
     /// `rec_del` fixture deletes.
     fn write_fasta(path: &std::path::Path) {
-        let mut seq = vec![b'A'; 100];
+        let mut seq = vec![b'A'; 1_000];
         seq[11] = b'C';
         let mut s = String::from(">chr1\n");
         s.push_str(&String::from_utf8(seq).unwrap());
+        s.push('\n');
+        s.push_str(">chr2\n");
+        s.push_str(&"A".repeat(1_000));
         s.push('\n');
         std::fs::write(path, s).unwrap();
     }

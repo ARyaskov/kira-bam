@@ -12,7 +12,7 @@ use tempfile::TempDir;
 
 use crate::cli::SortArgs;
 use crate::io::{
-    BamReader, BamWriter, OpenOptions, PgInfo, WriteOptions, append_pg, is_record_level_error,
+    BamReader, BamWriter, OpenOptions, PgInfo, RecordPolicy, RecordWriter, WriteOptions, append_pg,
     resolve_memory_hint,
 };
 use crate::markdup::{MarkdupOptions, mark_duplicates_in_memory};
@@ -351,12 +351,16 @@ fn name_segment(record: &RecordBuf, kind: SortKind) -> u8 {
 }
 
 pub fn run(args: SortArgs) -> Result<()> {
+    run_with_policy(args, RecordPolicy::Strict)
+}
+
+pub fn run_with_policy(args: SortArgs, policy: RecordPolicy) -> Result<()> {
     let kind = if args.name_sort {
         SortKind::QueryName
     } else {
         SortKind::Coordinate
     };
-    run_with_order(args, kind)
+    run_with_order(args, kind, policy)
 }
 
 pub(crate) fn group_file(
@@ -383,18 +387,18 @@ pub(crate) fn group_file(
         markdup_mode_ancient: false,
         markdup_supplementary: false,
     };
-    run_with_order(args, SortKind::QueryGroup)
+    run_with_order(args, SortKind::QueryGroup, RecordPolicy::Strict)
 }
 
-fn run_with_order(args: SortArgs, kind: SortKind) -> Result<()> {
+fn run_with_order(args: SortArgs, kind: SortKind, policy: RecordPolicy) -> Result<()> {
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(args.threads)
         .build()
         .context("create sort worker pool")?;
-    pool.install(|| run_in_pool(args, kind))
+    pool.install(|| run_in_pool(args, kind, policy))
 }
 
-fn run_in_pool(args: SortArgs, kind: SortKind) -> Result<()> {
+fn run_in_pool(args: SortArgs, kind: SortKind, policy: RecordPolicy) -> Result<()> {
     // `-m` is the budget for the whole sort, not per thread as in samtools.
     let mem_budget = resolve_memory_hint(
         &args.memory,
@@ -426,13 +430,16 @@ fn run_in_pool(args: SortArgs, kind: SortKind) -> Result<()> {
         None => TempDir::new()?,
     };
     let mut spill_index = 0usize;
+    let mut records = RecordWriter::new(policy);
+    let fmt = pick_fmt(&args);
     let mut rec = RecordBuf::default();
     while reader.read_record_buf(&mut rec)? {
         let flags = u16::from(rec.flags());
-        if args.require_flags != 0 && (flags & args.require_flags) != args.require_flags {
+        if flags & args.require_flags != args.require_flags || flags & args.filter_flags != 0 {
+            records.filtered();
             continue;
         }
-        if args.filter_flags != 0 && (flags & args.filter_flags) != 0 {
+        if !records.accept_for_sorting(&header, &rec, fmt)? {
             continue;
         }
         chunk_bytes += approx_heap_size(&rec);
@@ -473,10 +480,10 @@ fn run_in_pool(args: SortArgs, kind: SortKind) -> Result<()> {
                 supplementary: args.markdup_supplementary,
             };
             let _stats =
-                mark_duplicates_in_memory(&mut current_chunk, &opts).context("mark duplicates")?;
+                crate::markdup::mark_duplicates_in_memory_strict(&mut current_chunk, &opts)
+                    .context("mark duplicates")?;
             append_pg(&mut header, &PgInfo::new("markdup", !args.no_pg))?;
         }
-        let fmt = pick_fmt(&args);
         // Multi-threaded BGZF compression for BAM output. Cap at 8 workers
         // — empirically BGZF block compression saturates around there on
         // consumer SSDs and going wider just steals CPU from the rest of
@@ -498,24 +505,14 @@ fn run_in_pool(args: SortArgs, kind: SortKind) -> Result<()> {
         writer.write_header()?;
         if matches!(fmt, OutputFormat::Bam | OutputFormat::UncompressedBam) {
             let batch_budget = (mem_budget / 8).min(MAX_ENCODE_BATCH_BYTES);
-            let skipped = write_encoded_batches(&mut writer, &current_chunk, batch_budget)?;
-            report_skipped(skipped);
+            write_encoded_batches(&mut writer, &current_chunk, batch_budget)?;
         } else {
-            let mut skipped: u64 = 0;
-            for r in current_chunk.iter() {
-                if let Err(e) = writer.write_record_buf(r) {
-                    if !is_record_level_error(&e) {
-                        return Err(e);
-                    }
-                    skipped += 1;
-                    if skipped <= 5 {
-                        eprintln!("[kira-bam sort] skip record: {e:#}");
-                    }
-                }
+            for r in &current_chunk {
+                writer.write_record_buf(r)?;
             }
-            report_skipped(skipped);
         }
         writer.finish()?;
+        records.report("sort");
         return Ok(());
     }
     // Fail before producing any output: a silent sort-only fallback dropped all
@@ -542,6 +539,7 @@ fn run_in_pool(args: SortArgs, kind: SortKind) -> Result<()> {
     }
 
     merge_spills(spilled, header, &args, kind, tmpdir.path())?;
+    records.report("sort");
     Ok(())
 }
 
@@ -549,8 +547,7 @@ fn write_encoded_batches(
     writer: &mut BamWriter,
     records: &[RecordBuf],
     budget: usize,
-) -> Result<u64> {
-    let mut skipped = 0;
+) -> Result<()> {
     let mut start = 0;
     let workers = rayon::current_num_threads();
     let budget = budget.max(1);
@@ -565,21 +562,14 @@ fn write_encoded_batches(
         let header = writer.header();
         let encoded: Vec<_> = records[start..end]
             .par_chunks(record_count.div_ceil(workers))
-            .map(|chunk| crate::io::encode_records_into(header, chunk))
+            .map(|chunk| crate::io::try_encode_records_into(header, chunk))
             .collect();
-        for (raw, omitted) in encoded {
-            writer.write_preencoded(&raw)?;
-            skipped += omitted;
+        for raw in encoded {
+            writer.write_preencoded(&raw?)?;
         }
         start = end;
     }
-    Ok(skipped)
-}
-
-fn report_skipped(skipped: u64) {
-    if skipped > 0 {
-        eprintln!("[kira-bam sort] {skipped} records skipped as invalid");
-    }
+    Ok(())
 }
 
 fn pick_fmt(args: &SortArgs) -> OutputFormat {
@@ -685,13 +675,12 @@ fn merge_spills(
     dir: &std::path::Path,
 ) -> Result<()> {
     let mut pass = 0;
-    let mut skipped = 0;
     while spilled.len() > MAX_MERGE_FAN_IN {
         let mut next = Vec::with_capacity(spilled.len().div_ceil(MAX_MERGE_FAN_IN));
         for (i, runs) in spilled.chunks(MAX_MERGE_FAN_IN).enumerate() {
             let path = dir.join(format!("merge-{pass}-{i}.bam"));
             let mut writer = open_spill_writer(&path, &header)?;
-            skipped += merge_runs(runs, &mut writer, kind)?;
+            merge_runs(runs, &mut writer, kind)?;
             writer.finish()?;
             for run in runs {
                 std::fs::remove_file(run)
@@ -716,13 +705,12 @@ fn merge_spills(
         args.reference.as_deref(),
         write_opts,
     )?;
-    skipped += merge_runs(&spilled, &mut writer, kind)?;
+    merge_runs(&spilled, &mut writer, kind)?;
     writer.finish()?;
-    report_skipped(skipped);
     Ok(())
 }
 
-fn merge_runs(spilled: &[PathBuf], writer: &mut BamWriter, kind: SortKind) -> Result<u64> {
+fn merge_runs(spilled: &[PathBuf], writer: &mut BamWriter, kind: SortKind) -> Result<()> {
     let mut readers: Vec<BamReader> = spilled
         .iter()
         .map(|p| BamReader::open(p).context("reopen spill"))
@@ -743,17 +731,8 @@ fn merge_runs(spilled: &[PathBuf], writer: &mut BamWriter, kind: SortKind) -> Re
 
     writer.write_header()?;
 
-    let mut skipped: u64 = 0;
     while let Some(item) = heap.pop() {
-        if let Err(e) = writer.write_record_buf(&item.record) {
-            if !is_record_level_error(&e) {
-                return Err(e);
-            }
-            skipped += 1;
-            if skipped <= 5 {
-                eprintln!("[kira-bam sort] skip record: {e:#}");
-            }
-        }
+        writer.write_record_buf(&item.record)?;
         let src = item.src;
         let mut rec = item.record;
         if readers[src].read_record_buf(&mut rec)? {
@@ -765,7 +744,7 @@ fn merge_runs(spilled: &[PathBuf], writer: &mut BamWriter, kind: SortKind) -> Re
             });
         }
     }
-    Ok(skipped)
+    Ok(())
 }
 
 #[cfg(test)]

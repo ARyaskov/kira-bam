@@ -5,7 +5,7 @@ use noodles_sam::alignment::record::data::field::Tag;
 use noodles_sam::alignment::record_buf::data::field::Value;
 
 use crate::cli::FixmateArgs;
-use crate::io::{BamReader, BamWriter, PgInfo, append_pg, report_skipped, write_record_tolerant};
+use crate::io::{BamReader, BamWriter, PgInfo, RecordPolicy, RecordWriter, append_pg};
 use crate::types::OutputFormat;
 
 const FLAG_PAIRED: u16 = 0x1;
@@ -55,6 +55,10 @@ fn check_query_grouped(header: &noodles_sam::Header, force: bool) -> Result<()> 
 }
 
 pub fn run(args: FixmateArgs) -> Result<()> {
+    run_with_policy(args, RecordPolicy::Strict)
+}
+
+pub fn run_with_policy(args: FixmateArgs, policy: RecordPolicy) -> Result<()> {
     let mut reader = BamReader::open_with_reference(&args.input, args.reference.as_deref())
         .context("open input")?;
     let mut header = reader.header().clone();
@@ -75,12 +79,12 @@ pub fn run(args: FixmateArgs) -> Result<()> {
     let mut current_qname: Option<Vec<u8>> = None;
     let mut group: Vec<RecordBuf> = Vec::new();
     let mut rec = RecordBuf::default();
-    let mut skipped = 0u64;
+    let mut records = RecordWriter::new(policy);
 
     while reader.read_record_buf(&mut rec)? {
         let q: Vec<u8> = rec.name().map(|n| n.to_vec()).unwrap_or_default();
         if current_qname.as_ref().is_some_and(|c| *c != q) {
-            flush_group(&mut group, &mut writer, &args, &mut skipped)?;
+            flush_group(&mut group, &mut writer, &args, &mut records)?;
         }
         current_qname = Some(q);
         // The reader refills `rec` each round, so the group can take ownership
@@ -88,10 +92,10 @@ pub fn run(args: FixmateArgs) -> Result<()> {
         group.push(std::mem::take(&mut rec));
     }
     if !group.is_empty() {
-        flush_group(&mut group, &mut writer, &args, &mut skipped)?;
+        flush_group(&mut group, &mut writer, &args, &mut records)?;
     }
     writer.finish()?;
-    report_skipped("fixmate", skipped);
+    records.report("fixmate");
     Ok(())
 }
 
@@ -99,7 +103,7 @@ fn flush_group(
     group: &mut Vec<RecordBuf>,
     writer: &mut BamWriter,
     args: &FixmateArgs,
-    skipped: &mut u64,
+    records: &mut RecordWriter,
 ) -> Result<()> {
     let primary: Vec<usize> = (0..group.len())
         .filter(|&i| {
@@ -113,7 +117,7 @@ fn flush_group(
         let (left, right) = group.split_at_mut(b_idx);
         let a = &mut left[a_idx];
         let b = &mut right[0];
-        fix_mate_pair(a, b, args);
+        fix_mate_pair(a, b, args)?;
     } else if primary.len() == 1 {
         // Singleton: mark as unpaired-mate.
         let r = &mut group[primary[0]];
@@ -121,28 +125,29 @@ fn flush_group(
         f |= FLAG_MUNMAP;
         f &= !FLAG_PROPER_PAIR;
         *r.flags_mut() = Flags::from(f);
+        *r.template_length_mut() = 0;
     }
 
     for r in group.drain(..) {
         let f = u16::from(r.flags());
-        if args.remove_unpaired {
-            if (f & FLAG_UNMAP) != 0 {
-                continue;
-            }
-            if (f & FLAG_PAIRED) != 0 && (f & FLAG_MUNMAP) != 0 {
-                continue;
-            }
+        if args.remove_unpaired
+            && ((f & FLAG_UNMAP) != 0 || ((f & FLAG_PAIRED) != 0 && (f & FLAG_MUNMAP) != 0))
+        {
+            records.filtered();
+            continue;
         }
-        write_record_tolerant(writer, &r, "fixmate", skipped)?;
+        records.write(writer, &r)?;
     }
     Ok(())
 }
 
-fn fix_mate_pair(a: &mut RecordBuf, b: &mut RecordBuf, args: &FixmateArgs) {
+fn fix_mate_pair(a: &mut RecordBuf, b: &mut RecordBuf, args: &FixmateArgs) -> Result<()> {
     let a_flags = u16::from(a.flags());
     let b_flags = u16::from(b.flags());
     let a_unmap = (a_flags & FLAG_UNMAP) != 0;
     let b_unmap = (b_flags & FLAG_UNMAP) != 0;
+    let a_reverse = (a_flags & FLAG_REVERSE) != 0;
+    let b_reverse = (b_flags & FLAG_REVERSE) != 0;
 
     // Cross-set mate reference/position.
     *a.mate_reference_sequence_id_mut() = b.reference_sequence_id();
@@ -153,12 +158,12 @@ fn fix_mate_pair(a: &mut RecordBuf, b: &mut RecordBuf, args: &FixmateArgs) {
     // Cross-set mate strand and mate-unmap bits.
     let mut na = a_flags;
     let mut nb = b_flags;
-    if (b_flags & FLAG_REVERSE) != 0 {
+    if b_reverse {
         na |= FLAG_MATE_REVERSE;
     } else {
         na &= !FLAG_MATE_REVERSE;
     }
-    if (a_flags & FLAG_REVERSE) != 0 {
+    if a_reverse {
         nb |= FLAG_MATE_REVERSE;
     } else {
         nb &= !FLAG_MATE_REVERSE;
@@ -174,18 +179,32 @@ fn fix_mate_pair(a: &mut RecordBuf, b: &mut RecordBuf, args: &FixmateArgs) {
         nb &= !FLAG_MUNMAP;
     }
 
-    // Proper pair: same reference, both mapped, and the two reads facing each
-    // other — the leftmost on the forward strand, the rightmost on the
-    // reverse. Requiring only that the strands *differ* also accepted
-    // outward-facing (RF) pairs, which are exactly the ones a structural
-    // variant produces and which no aligner calls proper.
     let same_ref = a.reference_sequence_id() == b.reference_sequence_id()
         && a.reference_sequence_id().is_some();
-    let proper = !a_unmap && !b_unmap && same_ref && faces_inward(a, b);
-    if proper {
-        na |= FLAG_PROPER_PAIR;
-        nb |= FLAG_PROPER_PAIR;
+    let boundaries = if same_ref && !a_unmap && !b_unmap {
+        five_prime_boundary(a, a_reverse).zip(five_prime_boundary(b, b_reverse))
     } else {
+        None
+    };
+    let (a_len, b_len, inward) = if let Some((a5, b5)) = boundaries {
+        let delta = b5 - a5;
+        let a_len = i32::try_from(delta).context("template length exceeds the BAM range")?;
+        let b_len = i32::try_from(-delta).context("template length exceeds the BAM range")?;
+        // samtools orders the ends by their 5' boundaries and keeps input
+        // order on ties. POS cannot decide orientation for overlapping reads.
+        let inward = if a5 <= b5 {
+            !a_reverse && b_reverse
+        } else {
+            !b_reverse && a_reverse
+        };
+        (a_len, b_len, inward)
+    } else {
+        (0, 0, false)
+    };
+
+    // Geometry can invalidate an aligner's proper-pair decision. It cannot
+    // establish one without the aligner's library and insert size model.
+    if !inward {
         na &= !FLAG_PROPER_PAIR;
         nb &= !FLAG_PROPER_PAIR;
     }
@@ -193,20 +212,8 @@ fn fix_mate_pair(a: &mut RecordBuf, b: &mut RecordBuf, args: &FixmateArgs) {
     *a.flags_mut() = Flags::from(na);
     *b.flags_mut() = Flags::from(nb);
 
-    // TLEN: the signed 5'-to-5' distance between the mates, which is how
-    // htslib's `bam_mating_core` defines it. The old
-    // `rightmost_end - leftmost_start + 1` is a different quantity — the span
-    // of the template including both reads — and disagreed with samtools on
-    // every pair.
-    if same_ref && !a_unmap && !b_unmap {
-        let a5 = five_prime(a);
-        let b5 = five_prime(b);
-        *a.template_length_mut() = (b5 - a5) as i32;
-        *b.template_length_mut() = (a5 - b5) as i32;
-    } else {
-        *a.template_length_mut() = 0;
-        *b.template_length_mut() = 0;
-    }
+    *a.template_length_mut() = a_len;
+    *b.template_length_mut() = b_len;
 
     if args.add_mc_ms {
         add_mc_ms_tags(a, b);
@@ -219,42 +226,17 @@ fn fix_mate_pair(a: &mut RecordBuf, b: &mut RecordBuf, args: &FixmateArgs) {
     if a_unmap {
         b.data_mut().remove(&Tag::MATE_CIGAR);
     }
+    Ok(())
 }
 
-/// The read's 5'-most reference coordinate: POS on the forward strand, the
-/// alignment end on the reverse.
-fn five_prime(rec: &RecordBuf) -> i64 {
-    let start = rec
-        .alignment_start()
-        .map(|p| usize::from(p) as i64)
-        .unwrap_or(0);
-    if u16::from(rec.flags()) & FLAG_REVERSE != 0 {
-        rec.alignment_end()
-            .map(|p| usize::from(p) as i64)
-            .unwrap_or(start)
+/// Left or right boundary of the zero-based half-open alignment interval.
+fn five_prime_boundary(rec: &RecordBuf, reverse: bool) -> Option<i64> {
+    let start = i64::try_from(usize::from(rec.alignment_start()?)).ok()? - 1;
+    if reverse {
+        let span = i64::try_from(rec.alignment_span().unwrap_or(1)).ok()?;
+        start.checked_add(span)
     } else {
-        start
-    }
-}
-
-/// Do the mates point at each other (FR), rather than away (RF) or along the
-/// same strand (FF/RR)? The leftmost 5' end must be forward.
-fn faces_inward(a: &RecordBuf, b: &RecordBuf) -> bool {
-    let a_rev = u16::from(a.flags()) & FLAG_REVERSE != 0;
-    let b_rev = u16::from(b.flags()) & FLAG_REVERSE != 0;
-    if a_rev == b_rev {
-        return false;
-    }
-    let a_start = a.alignment_start().map(usize::from).unwrap_or(0);
-    let b_start = b.alignment_start().map(usize::from).unwrap_or(0);
-    // Whichever starts first must be the forward-strand read. Equal starts are
-    // ambiguous but still face inward under either assignment.
-    if a_start == b_start {
-        true
-    } else if a_start < b_start {
-        !a_rev
-    } else {
-        !b_rev
+        Some(start)
     }
 }
 

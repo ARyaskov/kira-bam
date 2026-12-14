@@ -12,6 +12,7 @@ use noodles_sam::header::record::value::map::program::tag as pg_tag;
 
 use crate::cli::MergeArgs;
 use crate::io::{BamReader, BamWriter, PgInfo, append_pg};
+use crate::reference::ReferenceDictionary;
 // Reuse the sort module's samtools-compatible ordering so `merge` and `sort`
 // agree on tie-breaks (coordinate: tid/pos/reverse-strand; name: strnum qname +
 // READ1/READ2 bits), with equal-key records resolved by input/source order.
@@ -72,8 +73,13 @@ pub fn run(args: MergeArgs) -> Result<()> {
     // and compute per-input tid remaps, but the readers are borrowed mutably for
     // the streaming merge below.
     let input_headers: Vec<Header> = readers.iter().map(|r| r.header().clone()).collect();
-    let (mut merged_header, tag_renames) =
+    let (mut merged_header, tag_renames, dictionary) =
         merge_headers(input_headers.iter().collect::<Vec<_>>(), kind)?;
+    if let Some(path) = args.reference.as_deref() {
+        dictionary.validate_fasta_path(path, "merge")?;
+    } else if input_headers.len() > 1 {
+        dictionary.warn_unverified("merge");
+    }
     append_pg(&mut merged_header, &PgInfo::new("merge", !args.no_pg))?;
     // Per-input map: local reference id → merged reference id (matched by @SQ name).
     let tid_maps = build_tid_maps(&input_headers, &merged_header);
@@ -190,7 +196,7 @@ impl TagRenames {
 pub(crate) fn merge_headers(
     headers: Vec<&Header>,
     kind: SortKind,
-) -> Result<(Header, Vec<TagRenames>)> {
+) -> Result<(Header, Vec<TagRenames>, ReferenceDictionary)> {
     use bstr::ByteSlice;
 
     let mut merged = headers
@@ -198,37 +204,16 @@ pub(crate) fn merge_headers(
         .copied()
         .cloned()
         .context("no input headers")?;
+    let dictionary = ReferenceDictionary::from_headers(headers.iter().copied())?;
     let mut tag_renames = vec![TagRenames::default(); headers.len()];
     for (i, h) in headers.iter().enumerate().skip(1) {
-        // @SQ: build the UNION across inputs, preserving first-seen order. A name
-        // shared by several inputs must agree on length (hard error); names unique
-        // to a later input are appended. Records from every input are then remapped
-        // out of their local tid space into this merged space (see `build_tid_maps`
-        // / `remap_ids`), so inputs whose @SQ lists are reordered — or are proper
-        // subsets/supersets of each other — no longer silently mis-reference reads.
+        // Build the union in first-seen order after validating shared references.
+        // The per-input TID maps translate local IDs into this dictionary.
         for (name_h, sq_h) in h.reference_sequences() {
-            // Take the length out by value first so we don't hold an immutable
-            // borrow of `merged` across the `insert` in the `None` arm.
-            let existing_len = merged
-                .reference_sequences()
-                .get(name_h.as_bstr())
-                .map(|sq_m| sq_m.length());
-            match existing_len {
-                Some(len_m) => {
-                    if len_m != sq_h.length() {
-                        anyhow::bail!(
-                            "input {i}: @SQ {} has length {} vs expected {}",
-                            name_h.as_bstr(),
-                            usize::from(sq_h.length()),
-                            usize::from(len_m)
-                        );
-                    }
-                }
-                None => {
-                    merged
-                        .reference_sequences_mut()
-                        .insert(name_h.clone(), sq_h.clone());
-                }
+            if !merged.reference_sequences().contains_key(name_h.as_bstr()) {
+                merged
+                    .reference_sequences_mut()
+                    .insert(name_h.clone(), sq_h.clone());
             }
         }
 
@@ -306,7 +291,8 @@ pub(crate) fn merge_headers(
     };
     set_header_order(&mut merged, sort_order, None);
 
-    Ok((merged, tag_renames))
+    dictionary.remove_unverified_checksums(&mut merged);
+    Ok((merged, tag_renames, dictionary))
 }
 
 /// For each input header, map its local reference id (the integer tid stored in

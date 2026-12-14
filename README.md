@@ -1,7 +1,6 @@
 # kira-bam
 
-High-performance BAM/SAM/CRAM toolkit written in Rust 2024. Drop-in
-samtools-compatible CLI — 31 subcommands, from `view`/`sort`/`index`/`merge`/
+High-performance BAM/SAM/CRAM toolkit written in Rust 2024. CLI with samtools-compatible workflows — 31 subcommands, from `view`/`sort`/`index`/`merge`/
 `markdup`/`flagstat` through `stats`, `mpileup`, `consensus` and the amplicon
 tools ([full list below](#commands)) — plus a library API for embedding directly
 into aligners and variant callers, designed to fuse the classic
@@ -27,8 +26,7 @@ Binary name: `kira-bam`.
 
 ## Commands
 
-31 subcommands, each mirroring its `samtools` counterpart in name, flag letters
-and output format. `kira-bam <command> --help` prints the full flag list.
+The 31 subcommands follow samtools conventions with command-specific differences described below. `kira-bam <command> --help` prints the full flag list.
 
 ### Conventions
 
@@ -67,7 +65,7 @@ Reference-aware operations compare sequence names, lengths and available
 inconsistent lengths fail before output. A missing M5 produces a warning
 because matching names and lengths alone cannot establish identity. When
 combining inputs, `merge` and `cat` omit a checksum if a contributing
-header lacks it. `mpileup --baq` also requires identical reference order
+header lacks it. BAQ-enabled `mpileup` also requires identical reference order
 and stages stdin in a temporary file to validate it before invoking samtools.
 
 ### Read, filter, write
@@ -116,7 +114,8 @@ kira-bam merge   -o out.bam [-n] [-f] [-u] [-T ref.fa] [-@ N] [--no-PG] in1.bam 
 kira-bam fixmate [-r] [-m] [-c] [-u] [-@ N] [-T ref.fa] [--no-PG]
                  [--assume-query-grouped] in.namesorted.bam out.bam
 kira-bam markdup [-r] [-d INT] [-s STATS] [-S] [-u] [-@ N] [-T ref.fa]
-                 [--barcode-tag TAG] [--mode-ancient] [--include-fails] [--allow-approximate]
+                 [--memory SIZE] [--tmpdir DIR] [--barcode-tag TAG] [--mode-ancient]
+                 [--include-fails] [--allow-approximate]
                  [--no-PG] in.sorted.bam out.bam
 ```
 
@@ -161,17 +160,30 @@ QC-failed reads are excluded by default. With `markdup --include-fails`,
 passing pairs take priority over failed pairs and single reads compete
 by quality score.
 
+Standalone `markdup` uses a sliding coordinate window and a temporary file
+of decisions indexed by record order. Keep the input file unchanged until
+the command finishes. Long fragments, distant clipping, cross-contig pairs,
+order violations, `-S`, optical analysis and window overflow can trigger
+external sorting. This may require another input scan and scratch space
+proportional to the input. `--tmpdir` chooses the scratch directory.
+`--memory` sets an approximate decision budget (default `64M`, minimum
+`4K`). Codec buffers, file buffers and individual oversized records use
+additional memory. Dense optical groups can require quadratic work on disk.
+The embedded in-memory API and fused sort keep their own memory policies.
+
 ### Index
 
 ```bash
-kira-bam index [-b|-c] [--min-shift N] [--depth N] [-@ N] [-o OUT] in.sorted.bam
+kira-bam index [-b|-c] [--min-shift N] [--depth auto|N] [-@ N] [-o OUT] in.sorted.bam
 kira-bam faidx [--line-width N] [-o OUT] ref.fa [region ...]
 kira-bam fqidx [-o OUT] reads.fastq [name ...]
 kira-bam dict  [-a ASSEMBLY] [-s SPECIES] [-u URI] [-o OUT] ref.fa
 ```
 
 - **`index`** — BAI by default, `-c` forces CSI (needed for chromosomes larger
-  than 2^29 bp); `--min-shift`/`--depth` tune the CSI binning (defaults 14/5).
+  than 2^29 bp). With `--min-shift` defaulting to 14, `--depth auto` chooses
+  the smallest depth satisfying `2^(min_shift + 3*depth) >= max(LN)`.
+  An explicit depth from 0 to 9 must cover the entire dictionary.
 - **`faidx`** — builds `ref.fa.fai` if missing, then extracts the requested
   regions (`chr` or `chr:start-end`) as FASTA at `--line-width` columns
   (default 60). With no region it just (re)builds the index.
@@ -187,13 +199,14 @@ kira-bam dict  [-a ASSEMBLY] [-s SPECIES] [-u URI] [-o OUT] ref.fa
 kira-bam flagstat      [-O text|json] [-T ref.fa] [-@ N] in.bam
 kira-bam idxstats      in.indexed.bam
 kira-bam stats         [-r ref.fa] [-t regions.bed] [--sample-name NAME] [-q INT] [-@ N] [-o OUT] in.bam
-kira-bam depth         [-a] [-b regions.bed] [-r REGION]... [-q INT] [-Q INT]
+kira-bam depth         [-a|-aa] [--samtools-compat] [-b regions.bed] [-r REGION]... [-q INT] [-Q INT]
                        [-T ref.fa] [-@ N] [-o OUT] in.indexed.bam
-kira-bam coverage      [-r REGION]... [-q INT] [-Q INT] [-H] [--columns LIST]
+kira-bam coverage      [--quality-policy samtools|measured] [-r REGION]... [-q INT] [-Q INT] [-H] [--columns LIST]
                        [-T ref.fa] [-@ N] [-o OUT] in.bam
 kira-bam bedcov        [-Q INT] [-o OUT] regions.bed in1.bam [in2.bam ...]
 kira-bam samples       [-X] [-T ref.fa] [-o OUT] in1.bam [in2.bam ...]
-kira-bam ampliconstats [-q INT] [-o OUT] amplicons.bed in1.bam [in2.bam ...]
+kira-bam ampliconstats [--primers|--intervals] [--metrics] [-m INT] [-d INT] [-q INT]
+                       [-T ref.fa] [-o OUT] amplicons.bed in1.bam [in2.bam ...]
 ```
 
 - **`flagstat`** — the usual QC-pass/QC-fail counts; `-O json` emits the machine
@@ -209,46 +222,76 @@ kira-bam ampliconstats [-q INT] [-o OUT] amplicons.bed in1.bam [in2.bam ...]
   the base quality floor and `-Q` sets the MAPQ floor. The long options
   `--min-baseq` and `--min-mapq` retain their meaning. Use `-g` to remove
   flags from the default exclusion mask and `--require-flags` to require all
-  bits of a mask.
+  bits of a mask. Sparse output jumps over uncovered gaps by default.
+  `--samtools-compat` emits zero rows within alignment spans, including
+  reference skips, even without `-a`. Use `-aa` to include unused contigs.
 - **`coverage`** — one summary row per reference (or per `-r` region). `-H`
   suppresses the header line; `--columns` takes a comma-separated subset of
   `rname,startpos,endpos,numreads,covbases,coverage,meandepth,meanbaseq,meanmapq`.
+  The optional `missingbaseq` and `missingmapq` columns count unavailable
+  base qualities and read mapping qualities after filtering. By default
+  `coverage`, `depth` and native `mpileup` use 255 for these sentinel values
+  in numeric filters. The default coverage means also include 255.
+  `--quality-policy measured` adds both counts, excludes missing qualities
+  from means and reports `NA` for an empty denominator. Filtering is unchanged.
+  If SEQ itself is absent, coverage counts the span but omits the missing
+  observations from mean base quality. Depth and pileup use Q0 for that case.
 - **`bedcov`** — appends one coverage column per input BAM to each BED interval.
 - **`samples`** — lists the `SM:` values found in `@RG` headers, one row per
   sample; `-X` prints one row per `@RG` instead.
-- **`ampliconstats`** — per-amplicon depth and read counts for the amplicons in
-  the BED, across one or more BAMs.
+- **`ampliconstats`** reads BED6 panels in primer order. Consecutive `+`
+  primers followed by `-` primers on a contig define one amplicon, including
+  alternative primers. Its interior runs from the largest left BED end to
+  the smallest right BED start (zero-based, half-open). Primer mode matches
+  clipped paired forward starts or reverse and unpaired ends within `-m`
+  bases (default 30). Later panel entries win ambiguous assignments.
+  The compact TSV reports one-based inclusive coordinates, assigned reads
+  overlapping the interior, mean aligned depth and percentage of positions
+  with depth at least `-d` (default 1). Only M, = and X contribute bases.
+  These boundaries and gap rules can differ from samtools 1.25 FDEPTH and
+  FPCOV. The output is not a plot-ampliconstats report.
+  Unstranded BED targets use the existing indexed BAM count table.
+  `--metrics` adds depth and breadth to that table. Use `--intervals` to
+  force independent targets or `--primers` to require a stranded panel.
 
 ### Pileup and consensus
 
 ```bash
-kira-bam mpileup   [-f ref.fa] [-r REGION]... [-q INT] [-Q INT] [-d INT] [-a] [-o OUT] in.bam ...
-kira-bam consensus [-q INT] [-Q INT] [-d INT] [--call-fraction F] [--line-width N]
+kira-bam mpileup   [-f ref.fa] [-B] [-A] [-x] [-r REGION]... [-q INT] [-Q INT] [-d INT] [-a] [-o OUT] in.bam ...
+kira-bam consensus [--mode majority|iupac|quality-weighted|reference-projected] [--indels]
+                   [-q INT] [-Q INT] [-d INT] [--call-fraction F] [--line-width N]
                    [-T ref.fa] [-o OUT] in.sorted.bam
 kira-bam tview     -p chr:pos [-w INT] [-d INT] [--no-color] in.indexed.bam [ref.fa]
 ```
 
-- **`mpileup`** — classic pileup text. `-f` supplies the reference column and
-  the real deleted reference bases in `-N` deletion markup (`N` filler
-  without one, lowercase on the reverse strand), `-r`
-  (repeatable) restricts to regions, `-d` caps depth per position (default
-  8000, `0` removes the cap), `-Q` defaults to 13. Reads with
-  UNMAP|SECONDARY|QCFAIL|DUP flags are excluded by default (samtools
-  `--ff` default; supplementary alignments are retained). `-r` bounds every
-  row, covered or zero-filled; `-a` emits every position including
-  zero-coverage ones, from the start to the end (or the `-r` span) of each
-  reference sequence that has reads — reference sequences without reads stay
-  absent even if a region names them. Multiple input BAMs each add their own
-  depth/bases/quality triplet, in the order the files are given; a position is
-  emitted when any input covers it (a position whose reads all fail `-Q` gets
-  a `0 * *` row), and an input lacking coverage there contributes a `0 * *`
-  triplet.
-- **`consensus`** — majority-call consensus as FASTA. `-d`/`--min-depth` is
-  the minimum observed depth to call a base (default 1; positions with fewer
-  observations become `N`, `0` disables the minimum), `--call-fraction` is the
-  fraction a base must reach to be called (default 0.5, below it becomes
-  `N`), `--line-width` the FASTA wrap (default 60). Input must be
-  coordinate-sorted.
+- **`mpileup`** enables BAQ with `-f` by default, using the external
+  `samtools` executable on PATH or the one named by `KIRA_BAM_SAMTOOLS`.
+  Without that executable, use `-B` to explicitly disable BAQ. Without
+  `-f` or with `-B`, pileup runs natively. `-A` includes anomalous pairs,
+  `-x` disables mate-overlap adjustment. Both modes exclude UNMAP, SECONDARY,
+  QCFAIL and DUP. Each input contributes its own depth, bases and qualities.
+  `-d` controls per-input read admission (default 8000, 0 unlimited) before
+  `-Q` (default 13). A first read at a later start can raise depth above
+  this value. A fully filtered column gets the `0 * *` triplet.
+  Repeat `-r` to query a union of regions. Native BAM queries merge BAI/CSI
+  chunks and retain reads spanning the boundary. `-a` fills gaps on represented
+  references. Indexed BAQ uses one samtools query per merged span. Unindexed
+  BAQ uses a BED filter, so `-a` can produce zero rows for a region with no
+  overlapping reads when the contig has reads elsewhere.
+- **`consensus`** emits wrapped FASTA in dictionary order. Use `-T` to
+  resolve explicit `=` bases in SEQ. A call requires `-d` observations
+  (default 1) and `--call-fraction` support (default 0.5). Reference skips
+  never vote. Gaps and unresolved calls become N. `majority` counts bases
+  equally and returns N for ties. `iupac` combines canonical alleles with
+  at least 20% support each if their combined support passes the threshold.
+  `quality-weighted` weights votes by `1 - 10^(-Q/10)`. Missing quality and
+  Q0 provide no weight. This is a weighted vote, distinct from the Bayesian
+  caller in samtools. `reference-projected` counts deletion votes but writes
+  N at a deleted position, keeping reference coordinates intact.
+  In the other modes, `--indels` lets supported deletions shorten the sequence
+  and votes on whole insertion alleles once per interbase boundary.
+  Insertions must also pass `-Q` at their lowest-quality base. Without this
+  option the output retains the reference length and insertions are ignored.
 - **`tview`** — non-interactive text alignment viewer: prints a fixed-width pile
   around `-p chr:pos` (samtools `tview -d T` style), `-w` bases wide and at most
   `-d` reads deep. `--no-color` suppresses the ANSI escapes.
@@ -260,13 +303,16 @@ kira-bam fastq        [-1 R1] [-2 R2] [-s SINGLETONS] [-0 ORPHANS] [--fasta] [-N
                       [--collate] [-T ref.fa] [-@ N] in.bam
 kira-bam import       -o out.bam [-s SAMPLE] [-g RG_ID] [-C] [-u] [-@ N] [--no-PG] r1.fq [r2.fq]
 kira-bam calmd        [-b] [-u] [-e] [--samtools-compat] [-@ N] [-o OUT] [--no-PG] in.bam ref.fa
-kira-bam ampliconclip -b primers.bed -o out.bam [--hard-clip] [-u] [-@ N] [-T ref.fa] [--no-PG] in.bam
+kira-bam ampliconclip -b primers.bed -o out.bam [--hard-clip] [--strand] [--both-ends]
+                       [--tolerance INT] [-u] [-@ N] [-T ref.fa] [--no-PG] in.bam
 ```
 
 - **`fastq`** — splits reads into `-1`/`-2`, with `-s` for singletons and `-0`
   for orphans (paired records that are neither READ1 nor READ2). `--fasta` drops
   the quality lines, `-N` appends the CASAVA `/1` `/2` suffixes, `--collate`
-  groups mates first when the input is not name-sorted.
+  groups mates first when the input is not name-sorted. Flag 0x10 reverses
+  both sequence orientation and quality order, including on unmapped reads.
+  Missing quality is rendered as `B` (Phred 33) like samtools fastq.
 - **`import`** — FASTQ to unaligned BAM. `-s` fills `@RG SM`, `-g` the
   read-group ID (default `1`), `-C` parses the CASAVA suffix and pulls the
   barcode into a `BC` tag.
@@ -276,8 +322,11 @@ kira-bam ampliconclip -b primers.bed -o out.bam [--hard-clip] [-u] [-@ N] [-T re
   1.25 behavior, `--samtools-compat` also matches identical non-N ambiguity
   codes such as R/R. `-b` writes BAM. `-e` is accepted for
   samtools compatibility but is currently a no-op.
-- **`ampliconclip`** — soft-clips reads at the primer boundaries in the BED;
-  `--hard-clip` hard-clips instead. Input must be coordinate-sorted.
+- **`ampliconclip`** clips the read's 5' end by default with a tolerance
+  of 5 bases. Use `--both-ends`, `--tolerance N` and `--strand` (BED6) to
+  adjust matching. The primer index accepts arbitrary input order.
+  `--hard-clip` trims SEQ and QUAL and removes invalid MM, ML and MN tags.
+  Output is marked unsorted because clipping can shift POS.
 
 ## Library use
 
@@ -311,6 +360,13 @@ return `RecordEncodeError` with the read name and underlying error. The
 legacy `encode_records_into` returns a buffer and a rejection count for
 existing callers. Check that count before publishing a batch. For explicit
 record recovery use `io::RecordWriter` with `RecordPolicy::SkipInvalid`.
+
+The CLI selects BAQ automatically. Library callers set `MpileupArgs.baq`
+explicitly and can use `mpileup::run_with_orphans`. See also
+`consensus::run_with_mode`, `coverage::run_with_policy`,
+`depth::run_with_span_zeros`, `markdup::run_with_memory` and
+`cli::args::index::AUTO_DEPTH`. Rust callers constructing amplicon argument
+structs or `PileupObs` directly must account for their new fields.
 
 ## Tests
 

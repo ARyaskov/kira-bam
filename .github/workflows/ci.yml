@@ -89,4 +89,6 @@ jobs:
         run: >-
           cargo test --locked --test golden --test mpileup_markup --test dedup_pipeline
           --test fixmate_fields --test markdup_strict --test reference_concordance
-          --test record_policy -- --nocapture
+          --test record_policy --test consensus_modes --test quality_compat
+          --test sparse_coordinates --test mpileup_compat --test markdup_bounded
+          --test amplicon_compat -- --nocapture

@@ -93,7 +93,12 @@ pub fn run_with_policy(args: CollateArgs, policy: RecordPolicy) -> Result<()> {
         }
     }
 
-    let mut writer = BamWriter::create(Some(&out_path), header.clone(), OutputFormat::Bam)?;
+    let mut writer = BamWriter::create_threaded(
+        Some(&out_path),
+        header.clone(),
+        OutputFormat::Bam,
+        args.threads,
+    )?;
     writer.write_header()?;
 
     match spill {

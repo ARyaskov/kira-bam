@@ -91,7 +91,7 @@ pub fn run(args: StatsArgs) -> Result<()> {
         None => None,
     };
 
-    let mut reader = BamReader::open_with_reference(&args.input, args.reference.as_deref())
+    let mut reader = BamReader::open_threaded(&args.input, args.reference.as_deref(), args.threads)
         .context("open input")?;
     let header = reader.header().clone();
     let mut st = Stats {

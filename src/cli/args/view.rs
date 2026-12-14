@@ -69,7 +69,7 @@ pub struct ViewArgs {
     #[arg(short = 'q', long = "min-mapq", default_value_t = 0)]
     pub min_mapq: u8,
 
-    /// Number of threads.
+    /// Threads for BAM compression or sequential BGZF input, including the producer (up to 8 workers).
     #[arg(short = '@', long = "threads", default_value_t = 4)]
     pub threads: usize,
 

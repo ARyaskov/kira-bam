@@ -34,7 +34,7 @@ pub fn run(args: ImportArgs) -> Result<()> {
         Some(p) => Some(FastqInput::open(p)?),
         None => None,
     };
-    let mut writer = BamWriter::create(Some(&args.output), header, fmt)?;
+    let mut writer = BamWriter::create_threaded(Some(&args.output), header, fmt, args.threads)?;
     writer.write_header()?;
 
     let rg_id = args.rg_id.clone();

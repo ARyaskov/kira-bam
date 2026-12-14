@@ -131,11 +131,12 @@ pub fn run(args: MergeArgs) -> Result<()> {
     } else {
         OutputFormat::Bam
     };
-    let mut writer = BamWriter::create_with_reference(
+    let mut writer = BamWriter::create_with_options(
         Some(&args.output),
         merged_header,
         fmt,
         args.reference.as_deref(),
+        crate::io::WriteOptions::for_threads(args.threads),
     )?;
     writer.write_header()?;
 

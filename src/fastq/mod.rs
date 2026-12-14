@@ -64,7 +64,7 @@ impl Outputs {
 
 pub fn run(args: FastqArgs) -> Result<()> {
     let mut outputs = Outputs::open(&args)?;
-    let mut reader = BamReader::open_with_reference(&args.input, args.reference.as_deref())
+    let mut reader = BamReader::open_threaded(&args.input, args.reference.as_deref(), args.threads)
         .context("open input")?;
 
     if !args.collate {

@@ -26,7 +26,7 @@ pub fn run_with_policy(args: AddReplaceRgArgs, policy: RecordPolicy) -> Result<(
     } else {
         OutputFormat::Bam
     };
-    let mut writer = BamWriter::create(Some(&args.output), header, fmt)?;
+    let mut writer = BamWriter::create_threaded(Some(&args.output), header, fmt, args.threads)?;
     writer.write_header()?;
 
     let mode = args.mode.as_str();

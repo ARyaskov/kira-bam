@@ -33,8 +33,8 @@ pub struct FastqArgs {
     #[arg(short = 'N', long = "casava")]
     pub casava: bool,
 
-    /// Accepted for CLI compatibility. It does not change the thread count.
-    #[arg(short = '@', long = "threads", default_value_t = 4)]
+    /// BGZF workers for sequential input files (0 or 1 is synchronous, maximum 8).
+    #[arg(short = '@', long = "threads", default_value_t = 0)]
     pub threads: usize,
 
     /// Collate reads by name (assume input is not name-sorted).

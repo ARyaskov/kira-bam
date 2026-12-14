@@ -205,7 +205,7 @@ pub fn run_with_span_zeros(args: DepthArgs, span_zeros: bool) -> Result<()> {
     let all_positions = args.all_positions >= 1 || args.aa;
     let all_refs = args.all_positions >= 2 || args.aa;
 
-    let mut reader = BamReader::open_with_reference(&args.input, args.reference.as_deref())
+    let mut reader = BamReader::open_threaded(&args.input, args.reference.as_deref(), args.threads)
         .context("open input")?;
     let header = reader.header().clone();
     // Resolved once rather than per record.

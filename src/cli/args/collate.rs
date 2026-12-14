@@ -17,8 +17,8 @@ pub struct CollateArgs {
     #[arg(short = 'f', long = "fast")]
     pub fast: bool,
 
-    /// Accepted for CLI compatibility. It does not change the thread count.
-    #[arg(short = '@', long = "threads", default_value_t = 4)]
+    /// BGZF workers for compressed BAM output (0 or 1 is synchronous, maximum 8).
+    #[arg(short = '@', long = "threads", default_value_t = 0)]
     pub threads: usize,
 
     /// Don't append a @PG record.

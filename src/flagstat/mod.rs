@@ -109,7 +109,7 @@ fn update_counts(c: &mut Counts, flags: u16, mapq: u8, ref_id: i32, mate_ref_id:
 }
 
 pub fn run(args: FlagstatArgs) -> Result<()> {
-    let mut reader = BamReader::open_with_reference(&args.input, args.reference.as_deref())
+    let mut reader = BamReader::open_threaded(&args.input, args.reference.as_deref(), args.threads)
         .context("open input")?;
     let mut totals = FlagstatTotals::default();
     let mut rec = RecordSummary::default();

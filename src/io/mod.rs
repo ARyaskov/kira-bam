@@ -196,7 +196,7 @@ const BAM_MAGIC: [u8; 4] = *b"BAM\x01";
 /// extra subfield carrying the block size; `gzip(1)` sets neither. Checking the
 /// header structure separates the two without decompressing, exactly as
 /// htslib's `hts_detect_format` does.
-fn is_bgzf_header(head: &[u8]) -> bool {
+pub(crate) fn is_bgzf_header(head: &[u8]) -> bool {
     const FEXTRA: u8 = 0x04;
     if head.len() < 12 || head[3] & FEXTRA == 0 {
         return false;
@@ -317,6 +317,22 @@ pub struct WriteOptions {
     pub compression_level: Option<bgzf::io::writer::CompressionLevel>,
 }
 
+const MAX_BGZF_WORKERS: usize = 8;
+
+impl WriteOptions {
+    pub(crate) fn for_threads(threads: usize) -> Self {
+        Self {
+            compression_workers: threads.min(MAX_BGZF_WORKERS),
+            ..Self::default()
+        }
+    }
+}
+
+pub(crate) fn threaded_bgzf(file: File, threads: usize) -> bgzf::io::MultithreadedReader<File> {
+    let workers = std::num::NonZero::new(threads.clamp(1, MAX_BGZF_WORKERS)).unwrap();
+    bgzf::io::MultithreadedReader::with_worker_count(workers, file)
+}
+
 /// Read-side IO options. Default = stream the file via buffered `read()`.
 /// Setting `mmap = true` switches BAM/SAM input to mmap-backed reads.
 ///
@@ -416,6 +432,7 @@ impl RecordSummary {
 }
 
 enum ReaderImpl {
+    BamMt(bam::io::Reader<bgzf::io::MultithreadedReader<File>>),
     Bam(bam::io::Reader<bgzf::io::Reader<File>>),
     BamMmap(bam::io::Reader<bgzf::io::Reader<Cursor<MmapView>>>),
     Sam(sam::io::Reader<BufReader<File>>),
@@ -511,10 +528,24 @@ impl CramSource {
                     )
                     .context("decode CRAM slice records")?;
                 for record in &records {
-                    self.decoded.push(
-                        RecordBuf::try_from_alignment_record(header, record)
-                            .context("convert CRAM record")?,
-                    );
+                    let mut converted = RecordBuf::try_from_alignment_record(header, record)
+                        .context("convert CRAM record")?;
+                    // A slice can link mates across references. Computing a
+                    // span from their local positions gives a meaningless TLEN.
+                    if let (Some(tid), Some(mate_tid)) = (
+                        converted.reference_sequence_id(),
+                        converted.mate_reference_sequence_id(),
+                    ) && tid != mate_tid
+                    {
+                        *converted.template_length_mut() = 0;
+                    }
+                    // CRAM omits MAPQ on unmapped reads. Match the value
+                    // emitted by HTSlib when reconstructing SAM or BAM.
+                    if converted.flags().is_unmapped() && converted.mapping_quality().is_none() {
+                        *converted.mapping_quality_mut() =
+                            Some(sam::alignment::record::MappingQuality::MIN);
+                    }
+                    self.decoded.push(converted);
                 }
             }
             if !self.decoded.is_empty() {
@@ -588,9 +619,30 @@ impl BamReader {
         P: AsRef<Path>,
         R: AsRef<Path>,
     {
-        let path = path.as_ref();
+        Self::open_configured(
+            path.as_ref(),
+            reference.as_ref().map(AsRef::as_ref),
+            options,
+            0,
+        )
+    }
+
+    pub(crate) fn open_threaded(
+        path: &Path,
+        reference: Option<&Path>,
+        threads: usize,
+    ) -> Result<Self> {
+        Self::open_configured(path, reference, OpenOptions::default(), threads)
+    }
+
+    fn open_configured(
+        path: &Path,
+        reference: Option<&Path>,
+        options: OpenOptions,
+        threads: usize,
+    ) -> Result<Self> {
         if path == Path::new("-") {
-            return Self::from_reader(io::stdin(), reference.as_ref().map(AsRef::as_ref));
+            return Self::from_reader(io::stdin(), reference);
         }
         let fmt = detect_format(path).context("detect input format")?;
         match fmt {
@@ -609,6 +661,11 @@ impl BamReader {
                     });
                 }
                 let file = File::open(path).context("open BAM")?;
+                if threads > 1 {
+                    let mut reader = bam::io::Reader::from(threaded_bgzf(file, threads));
+                    let header = reader.read_header().context("read BAM header")?;
+                    return Ok(Self::with_header(ReaderImpl::BamMt(reader), header));
+                }
                 let mut reader = bam::io::Reader::new(file);
                 let header = reader.read_header().context("read BAM header")?;
                 Ok(Self {
@@ -643,6 +700,16 @@ impl BamReader {
             }
             InputFormat::BgzfSam => {
                 let file = File::open(path).context("open BGZF SAM")?;
+                if threads > 1 {
+                    let input: StreamReader =
+                        BufReader::with_capacity(1 << 20, Box::new(threaded_bgzf(file, threads)));
+                    let mut reader = sam::io::Reader::new(input);
+                    let header = reader.read_header().context("read SAM header (BGZF)")?;
+                    return Ok(Self::with_header(
+                        ReaderImpl::StreamSam(reader, fmt),
+                        header,
+                    ));
+                }
                 let bgz = bgzf::io::Reader::new(file);
                 let mut reader = sam::io::Reader::new(BufReader::with_capacity(1 << 20, bgz));
                 let header = reader.read_header().context("read SAM header (BGZF)")?;
@@ -655,10 +722,8 @@ impl BamReader {
             }
             InputFormat::Cram => {
                 let file = File::open(path).context("open CRAM")?;
-                let (inner, header) = CramSource::open(
-                    BufReader::with_capacity(1 << 20, Box::new(file)),
-                    reference.as_ref().map(AsRef::as_ref),
-                )?;
+                let (inner, header) =
+                    CramSource::open(BufReader::with_capacity(1 << 20, Box::new(file)), reference)?;
                 Ok(Self::with_header(inner, header))
             }
         }
@@ -723,6 +788,10 @@ impl BamReader {
 
     pub fn read_record_buf(&mut self, buf: &mut RecordBuf) -> Result<bool> {
         match &mut self.inner {
+            ReaderImpl::BamMt(r) => Ok(r
+                .read_record_buf(&self.header, buf)
+                .context("read BAM record")?
+                > 0),
             ReaderImpl::Bam(r) => {
                 let n = r
                     .read_record_buf(&self.header, buf)
@@ -770,27 +839,10 @@ impl BamReader {
     /// would decode. Allocation-free for BAM; SAM and CRAM fall back to a full
     /// decode, having no lazy form.
     pub fn read_summary(&mut self, out: &mut RecordSummary) -> Result<bool> {
-        match &mut self.inner {
-            ReaderImpl::Bam(r) => {
-                let n = r
-                    .read_record(&mut self.raw)
-                    .context("read BAM record header")?;
-                if n == 0 {
-                    return Ok(false);
-                }
-                out.fill_from_raw(&self.raw)?;
-                Ok(true)
-            }
-            ReaderImpl::BamMmap(r) => {
-                let n = r
-                    .read_record(&mut self.raw)
-                    .context("read BAM record header (mmap)")?;
-                if n == 0 {
-                    return Ok(false);
-                }
-                out.fill_from_raw(&self.raw)?;
-                Ok(true)
-            }
+        let size = match &mut self.inner {
+            ReaderImpl::Bam(r) => r.read_record(&mut self.raw),
+            ReaderImpl::BamMt(r) => r.read_record(&mut self.raw),
+            ReaderImpl::BamMmap(r) => r.read_record(&mut self.raw),
             _ => {
                 let mut buf = std::mem::take(&mut self.summary_fallback);
                 let more = self.read_record_buf(&mut buf)?;
@@ -798,9 +850,15 @@ impl BamReader {
                     out.fill_from_buf(&buf);
                 }
                 self.summary_fallback = buf;
-                Ok(more)
+                return Ok(more);
             }
         }
+        .context("read BAM record header")?;
+        if size == 0 {
+            return Ok(false);
+        }
+        out.fill_from_raw(&self.raw)?;
+        Ok(true)
     }
 
     /// Byte offset into the *compressed* stream, for BAM input only.
@@ -810,6 +868,7 @@ impl BamReader {
     /// exactly.
     pub fn compressed_position(&self) -> Option<u64> {
         match &self.inner {
+            ReaderImpl::BamMt(r) => Some(r.get_ref().virtual_position().compressed()),
             ReaderImpl::Bam(r) => Some(r.get_ref().virtual_position().compressed()),
             ReaderImpl::BamMmap(r) => Some(r.get_ref().virtual_position().compressed()),
             _ => None,
@@ -818,9 +877,10 @@ impl BamReader {
 
     pub fn input_format(&self) -> InputFormat {
         match self.inner {
-            ReaderImpl::Bam(_) | ReaderImpl::BamMmap(_) | ReaderImpl::StreamBam(_) => {
-                InputFormat::Bam
-            }
+            ReaderImpl::Bam(_)
+            | ReaderImpl::BamMt(_)
+            | ReaderImpl::BamMmap(_)
+            | ReaderImpl::StreamBam(_) => InputFormat::Bam,
             ReaderImpl::Sam(_) | ReaderImpl::SamMmap(_) => InputFormat::Sam,
             ReaderImpl::SamBgzf(_) => InputFormat::BgzfSam,
             ReaderImpl::Cram(_) => InputFormat::Cram,
@@ -858,6 +918,21 @@ enum WriterImpl {
 }
 
 impl BamWriter {
+    pub(crate) fn create_threaded<P: AsRef<Path>>(
+        path: Option<P>,
+        header: Header,
+        fmt: OutputFormat,
+        threads: usize,
+    ) -> Result<Self> {
+        Self::create_with_options(
+            path,
+            header,
+            fmt,
+            None::<&Path>,
+            WriteOptions::for_threads(threads),
+        )
+    }
+
     pub fn create<P: AsRef<Path>>(
         path: Option<P>,
         header: Header,
@@ -1027,7 +1102,29 @@ impl BamWriter {
             WriterImpl::Bam(w) => w.write_alignment_record(&self.header, record),
             WriterImpl::BamMt(w) => w.write_alignment_record(&self.header, record),
             WriterImpl::Sam(w) => w.write_alignment_record(&self.header, record),
-            WriterImpl::Cram(w) => w.write_alignment_record(&self.header, record),
+            WriterImpl::Cram(w) => {
+                let sequence_len = record.sequence().as_ref().len();
+                let qualities_len = record.quality_scores().as_ref().len();
+                if qualities_len == 0 && sequence_len != 0 {
+                    // The CRAM encoder sets the quality-array flag even for
+                    // missing QUAL. Write the full sentinel array so its
+                    // length matches the read length the decoder uses.
+                    let mut padded = record.clone();
+                    padded
+                        .quality_scores_mut()
+                        .as_mut()
+                        .resize(sequence_len, crate::quality::MISSING);
+                    w.write_alignment_record(&self.header, &padded)
+                } else if qualities_len != sequence_len {
+                    let error = io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "sequence and quality scores have different lengths",
+                    );
+                    return Err(RecordEncodeError::new(record, error).into());
+                } else {
+                    w.write_alignment_record(&self.header, record)
+                }
+            }
         };
         if let Err(e) = result {
             // A sink can also return InvalidInput or InvalidData. Confirm
@@ -1192,6 +1289,28 @@ mod finish_tests {
         Header::default()
     }
 
+    #[test]
+    fn bgzf_worker_selection_is_bounded_and_preserves_the_sync_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workers.bam");
+        for workers in [0, 1, 3, usize::MAX] {
+            assert_eq!(
+                WriteOptions::for_threads(workers).compression_workers,
+                workers.min(8)
+            );
+            let mut writer =
+                BamWriter::create_threaded(Some(&path), header(), OutputFormat::Bam, workers)
+                    .unwrap();
+            assert_eq!(matches!(writer.inner, WriterImpl::BamMt(_)), workers > 1);
+            writer.write_header().unwrap();
+            writer.finish().unwrap();
+            let mut reader = BamReader::open_threaded(&path, None, workers).unwrap();
+            assert_eq!(matches!(reader.inner, ReaderImpl::BamMt(_)), workers > 1);
+            assert_eq!(reader.input_format(), InputFormat::Bam);
+            assert!(!reader.read_record_buf(&mut RecordBuf::default()).unwrap());
+        }
+    }
+
     /// Output is buffered, so nothing reaches the sink until finalisation —
     /// which is why discarding `finish`'s result truncated files silently.
     #[test]
@@ -1299,14 +1418,17 @@ mod uncompressed_tests {
 
         assert_eq!(detect_format(&path).unwrap(), InputFormat::BgzfSam);
 
-        let mut reader = BamReader::open(&path).unwrap();
-        assert_eq!(reader.header().reference_sequences().len(), 1);
-        let mut rec = RecordBuf::default();
-        let mut n = 0;
-        while reader.read_record_buf(&mut rec).unwrap() {
-            n += 1;
+        for threads in [0, 3] {
+            let mut reader = BamReader::open_threaded(&path, None, threads).unwrap();
+            assert_eq!(reader.input_format(), InputFormat::BgzfSam);
+            assert_eq!(reader.header().reference_sequences().len(), 1);
+            let mut rec = RecordBuf::default();
+            let mut n = 0;
+            while reader.read_record_buf(&mut rec).unwrap() {
+                n += 1;
+            }
+            assert_eq!(n, 2);
         }
-        assert_eq!(n, 2);
     }
 
     /// Plain `gzip` output is not BGZF and cannot be read; the error has to say

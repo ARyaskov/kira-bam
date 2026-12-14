@@ -74,7 +74,8 @@ pub fn run_with_policy(args: AmpliconclipArgs, policy: RecordPolicy) -> Result<(
     } else {
         OutputFormat::Bam
     };
-    let mut writer = BamWriter::create(Some(&args.output), header.clone(), fmt)?;
+    let mut writer =
+        BamWriter::create_threaded(Some(&args.output), header.clone(), fmt, args.threads)?;
     writer.write_header()?;
 
     // Contig names resolved once, not rebuilt as a String per record.

@@ -28,8 +28,8 @@ pub struct IndexArgs {
     #[arg(long = "depth", default_value = "auto", value_parser = parse_depth)]
     pub depth: u8,
 
-    /// Accepted for CLI compatibility. This command runs single-threaded.
-    #[arg(short = '@', long = "threads", default_value_t = 4)]
+    /// BGZF workers for sequential input files (0 or 1 is synchronous, maximum 8).
+    #[arg(short = '@', long = "threads", default_value_t = 0)]
     pub threads: usize,
 }
 

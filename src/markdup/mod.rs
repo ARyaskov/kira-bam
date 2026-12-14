@@ -241,11 +241,12 @@ pub fn run_with_memory(
     } else {
         OutputFormat::Bam
     };
-    let mut writer = BamWriter::create_with_reference(
+    let mut writer = BamWriter::create_with_options(
         Some(&args.output),
         header,
         fmt,
         args.reference.as_deref(),
+        crate::io::WriteOptions::for_threads(args.threads),
     )?;
     writer.write_header()?;
 

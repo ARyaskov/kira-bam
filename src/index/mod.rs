@@ -23,15 +23,27 @@ pub fn run(args: IndexArgs) -> Result<()> {
         ensure_distinct_output(&args.input, &out)?;
     }
     let file = File::open(&args.input).with_context(|| format!("open {}", args.input.display()))?;
-    let mut reader = bam::io::Reader::new(file);
+    if args.threads > 1 {
+        let bgzf = crate::io::threaded_bgzf(file, args.threads);
+        build(&args, &out, bam::io::Reader::from(bgzf))
+    } else {
+        build(&args, &out, bam::io::Reader::new(file))
+    }
+}
+
+fn build(
+    args: &IndexArgs,
+    out: &std::path::Path,
+    mut reader: bam::io::Reader<impl noodles_bgzf::io::BufRead>,
+) -> Result<()> {
     let header = reader.read_header().context("read header")?;
     check_sort_order_header(&header)?;
     let n_refs = header.reference_sequences().len();
-    if !csi_format {
+    if !args.csi {
         let mut indexer: Indexer<LinearIndex> = Indexer::default();
-        index_records(&args, &mut reader, &header, &mut indexer)?;
+        index_records(args, &mut reader, &header, &mut indexer)?;
         let index = indexer.build(n_refs);
-        let mut writer = bam::bai::io::Writer::new(BufferedOutput::create(Some(&out))?);
+        let mut writer = bam::bai::io::Writer::new(BufferedOutput::create(Some(out))?);
         writer.write_index(&index).context("write BAI")?;
         return writer.into_inner().finish();
     }
@@ -60,10 +72,10 @@ pub fn run(args: IndexArgs) -> Result<()> {
     );
     let mut indexer: Indexer<BinnedIndex> =
         Indexer::new(args.min_shift, depth).context("invalid CSI min shift or depth")?;
-    index_records(&args, &mut reader, &header, &mut indexer)?;
+    index_records(args, &mut reader, &header, &mut indexer)?;
     let index = indexer.build(n_refs);
 
-    let mut writer = csi::io::Writer::new(BufferedOutput::create(Some(&out))?);
+    let mut writer = csi::io::Writer::new(BufferedOutput::create(Some(out))?);
     writer.write_index(&index).context("write CSI")?;
     writer
         .into_inner()
@@ -80,7 +92,7 @@ pub fn run(args: IndexArgs) -> Result<()> {
 /// from it is wrong in a way nothing reports — queries silently miss reads.
 fn index_records<I>(
     args: &IndexArgs,
-    reader: &mut bam::io::Reader<noodles_bgzf::io::Reader<File>>,
+    reader: &mut bam::io::Reader<impl noodles_bgzf::io::BufRead>,
     header: &noodles_sam::Header,
     indexer: &mut Indexer<I>,
 ) -> Result<()>

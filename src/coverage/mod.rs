@@ -85,7 +85,7 @@ pub fn run(args: CoverageArgs) -> Result<()> {
 }
 
 pub fn run_with_policy(args: CoverageArgs, policy: QualityPolicy) -> Result<()> {
-    let reader = BamReader::open_with_reference(&args.input, args.reference.as_deref())
+    let reader = BamReader::open_threaded(&args.input, args.reference.as_deref(), args.threads)
         .context("open input")?;
     let refs: Vec<_> = reader
         .header()

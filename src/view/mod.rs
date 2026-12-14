@@ -12,8 +12,7 @@ use crate::types::OutputFormat;
 
 /// `sort`'s thread-to-worker convention for BAM output: leave one core for the
 /// producing thread, clamp the BGZF deflate pool at 8. Applied to every `view`
-/// BAM write site (`-@` is the BGZF compression parallelism; SAM/CRAM ignore
-/// it).
+/// BAM write site. Other streaming paths can use the pool for decompression.
 fn compression_workers(threads: usize) -> usize {
     threads.saturating_sub(1).clamp(1, 8)
 }
@@ -68,7 +67,12 @@ fn run_streaming(
     opts: WriteOptions,
     records: &mut RecordWriter,
 ) -> Result<()> {
-    let mut reader = BamReader::open_with_reference(&args.input, args.reference.as_deref())
+    let read_workers = if args.count || !matches!(fmt, OutputFormat::Bam) {
+        opts.compression_workers
+    } else {
+        0
+    };
+    let mut reader = BamReader::open_threaded(&args.input, args.reference.as_deref(), read_workers)
         .context("open input")?;
     let mut header = reader.header().clone();
     let exclude = resolve_exclude_regions(&args.exclude_regions, &header)?;

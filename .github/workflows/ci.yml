@@ -16,7 +16,7 @@ jobs:
     name: rustfmt
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Rust stable
         run: rustup toolchain install stable --component rustfmt --profile minimal --no-self-update
       - run: cargo fmt --all -- --check
@@ -25,7 +25,7 @@ jobs:
     name: clippy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Rust stable
         run: rustup toolchain install stable --component clippy --profile minimal --no-self-update
       - uses: Swatinem/rust-cache@v2
@@ -45,7 +45,7 @@ jobs:
           - os: windows-latest
             toolchain: "1.95"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Rust ${{ matrix.toolchain }}
         run: rustup toolchain install ${{ matrix.toolchain }} --profile minimal --no-self-update
       - name: Pin toolchain
@@ -62,7 +62,7 @@ jobs:
     name: docs
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Rust stable
         run: rustup toolchain install stable --profile minimal --no-self-update
       - uses: Swatinem/rust-cache@v2
@@ -72,23 +72,39 @@ jobs:
         run: cargo doc --no-deps --workspace
 
   golden-samtools:
-    name: byte-compat goldens (samtools)
+    name: Compatibility with samtools 1.25
+    env:
+      SAMTOOLS_VERSION: "1.25"
+      SAMTOOLS_SHA256: 8bbd2b3cb447953149a74ab0b00e3ec4e88a789a27b8373a31fa6b5b2dee02b1
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Rust stable
         run: rustup toolchain install stable --profile minimal --no-self-update
       - uses: Swatinem/rust-cache@v2
-      - name: Install samtools
+      - name: Build the pinned samtools release with its bundled HTSlib
+        working-directory: ${{ runner.temp }}
         run: |
-          sudo apt-get update && sudo apt-get install -y samtools
-          samtools --version
-      - name: Test (golden, byte-compat)
-        env:
-          KIRA_BAM_SAMTOOLS: /usr/bin/samtools
-        run: >-
-          cargo test --locked --test golden --test mpileup_markup --test dedup_pipeline
-          --test fixmate_fields --test markdup_strict --test reference_concordance
-          --test record_policy --test consensus_modes --test quality_compat
-          --test sparse_coordinates --test mpileup_compat --test markdup_bounded
-          --test amplicon_compat -- --nocapture
+          set -euo pipefail
+          release="samtools-${SAMTOOLS_VERSION}"
+          curl --fail --location --retry 3 --output "$release.tar.bz2" \
+            "https://github.com/samtools/samtools/releases/download/$SAMTOOLS_VERSION/$release.tar.bz2"
+          echo "$SAMTOOLS_SHA256  $release.tar.bz2" | sha256sum --check
+          tar -xjf "$release.tar.bz2"
+          cd "$release"
+          ./configure --without-curses --enable-configure-htslib --disable-libcurl
+          make -j2 samtools
+          ./samtools --version | tee versions.txt
+          grep -Fx "samtools $SAMTOOLS_VERSION" versions.txt
+          grep -Fx "Using htslib $SAMTOOLS_VERSION" versions.txt
+          echo "KIRA_BAM_SAMTOOLS=$PWD/samtools" >> "$GITHUB_ENV"
+      - name: Run the full compatibility matrix and require the oracle
+        run: |
+          set -euo pipefail
+          test -x "$KIRA_BAM_SAMTOOLS"
+          log="$RUNNER_TEMP/compatibility.log"
+          cargo test --locked --workspace --tests -- --nocapture 2>&1 | tee "$log"
+          if grep -Ei 'SKIPPED.*samtools|samtools.*skipped|skip: set KIRA_BAM_SAMTOOLS' "$log"; then
+            exit 1
+          fi
+          grep -F '"status":"EXECUTED"' "$log" | grep -F '"comparison_passed":true'

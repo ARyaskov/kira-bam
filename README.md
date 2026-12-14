@@ -32,11 +32,21 @@ The 31 subcommands follow samtools conventions with command-specific differences
 
 | Flag | Meaning |
 | --- | --- |
-| `-@, --threads N` | Worker threads. Default 4 (`sort` defaults to 8). |
+| `-@, --threads N` | BGZF workers. Default 0, except for `view` (4) and `sort` (8). |
 | `-T, --reference REF.fa` | Reference FASTA — required to read or write CRAM. The `.fai` must sit next to it. |
 | `-o, --output PATH` | Output path. Text-producing commands default to stdout. |
 | `-u, --uncompressed` | Write BGZF level 0. |
 | `--no-PG` | Do not append the `@PG` provenance record to the output header. |
+
+For `depth`, `coverage`, `fastq`, `flagstat`, `stats`, `index` and `split`, `-@`
+parallelizes sequential BGZF file input. For `fixmate`, `markdup`, `merge`,
+`collate`, `addreplacerg`, `ampliconclip` and `import`, it parallelizes
+compressed BAM output. These commands and `calmd` use synchronous I/O for
+0 or 1 and cap the BGZF pool at 8 workers. `calmd` and `view` prioritize
+compressed BAM output and otherwise parallelize sequential BGZF file input.
+Indexed region reads, stdin, CRAM and uncompressed output use synchronous I/O.
+`view` and `sort` count the producer within N and reserve up to 8 BGZF workers.
+`sort` also uses a local pool to order records.
 
 Input format (SAM / BAM / CRAM) is sniffed from the magic bytes, not from the
 file extension — a mismatched extension only prints a warning. Four commands
@@ -78,7 +88,7 @@ kira-bam cat      -o out.bam [-l INT] [-h HEADER] [-T ref.fa] [--no-PG] in1.bam 
 kira-bam split    [-f FORMAT] [-d TAG] [-@ N] [-T ref.fa] [--no-PG] in.bam
 kira-bam reheader -o out.bam [-T ref.fa] [--no-PG] new_header.sam in.bam
 kira-bam addreplacerg -o out.bam -r "ID:foo\tSM:bar" [-m MODE] [-u] [-@ N] [-T ref.fa] [--no-PG] in.bam
-kira-bam quickcheck [-v] [-u] in1.bam in2.bam ...
+kira-bam quickcheck [-v] [-q] [-u] in1.bam in2.bam ...
 ```
 
 - **`view`** — `-b`/`-S`/`-C`/`-u` select the output format (`-C` needs `-T`),
@@ -100,9 +110,13 @@ kira-bam quickcheck [-v] [-u] in1.bam in2.bam ...
   `-o` is mandatory: unlike samtools, kira-bam never rewrites in place.
 - **`addreplacerg`** — `-r` is the new `@RG` line; `-m` is one of `orphan-only`
   (default), `overwrite_all`, `overwrite_orphans`, `lenient`.
-- **`quickcheck`** — exits non-zero if any input is truncated or corrupt. `-v`
-  prints one diagnostic per failing file; `-u` treats unrecognized formats as OK
-  (samtools fails them).
+- **`quickcheck`** checks the file type, alignment header and applicable
+  BGZF or CRAM EOF marker without decoding interior records. A successful
+  check cannot rule out corruption in the middle of a file. `-u` allows
+  sequence data without reference targets. Unknown formats still fail.
+  `-v` lists failed paths on stdout and `-q` suppresses warnings.
+  Exit status combines the bits for open failure (2), unknown format (4),
+  invalid header or missing targets (8) and missing EOF marker (16).
 
 ### Order, merge, deduplicate
 
@@ -112,7 +126,7 @@ kira-bam sort    [-n] [-u|-l INT] [-m MEM] [--tmpdir DIR] [--reference ref.fa]
 kira-bam collate [-f] [-r BUCKETS] [-T TMPDIR] [--reference ref.fa] [-@ N] [--no-PG] in.bam out_prefix
 kira-bam merge   -o out.bam [-n] [-f] [-u] [-T ref.fa] [-@ N] [--no-PG] in1.bam in2.bam ...
 kira-bam fixmate [-r] [-m] [-c] [-u] [-@ N] [-T ref.fa] [--no-PG]
-                 [--assume-query-grouped] in.namesorted.bam out.bam
+                 [--assume-query-grouped] [--samtools-compat] in.namesorted.bam out.bam
 kira-bam markdup [-r] [-d INT] [-s STATS] [-S] [-u] [-@ N] [-T ref.fa]
                  [--memory SIZE] [--tmpdir DIR] [--barcode-tag TAG] [--mode-ancient]
                  [--include-fails] [--allow-approximate]
@@ -139,9 +153,16 @@ kira-bam markdup [-r] [-d INT] [-s STATS] [-S] [-u] [-@ N] [-T ref.fa]
   overwrites an existing output.
 - **`fixmate`** — updates mate coordinates and signed TLEN using the two
   mapped 5′ boundaries. It clears an implausible proper-pair bit and preserves
-  the aligner's decision for plausible pairs. Use `-m` to populate `MC` and
-  `ms` before duplicate marking. Input must be grouped by query name.
+  the aligner's decision for plausible pairs. It updates `MC` and `MQ` from
+  the mate and synchronizes supplementary alignments with the opposite
+  primary. `-m` adds the mate score `ms` used by duplicate marking.
+  `-c` adds the template CIGAR `ct` to the leftmost mapped mate on a shared
+  reference. `-r` removes unmapped and secondary records while retaining
+  mapped orphans. Input must be grouped by query name.
   `--assume-query-grouped` skips the header check when mates are adjacent.
+  By default stale mate-unmapped flags are corrected and absent qualities
+  contribute zero to `ms`. `--samtools-compat` reproduces samtools 1.25
+  behavior for stale mate fields, missing qualities and extra primaries.
 - **`markdup`** — flags FLAG 0x400; `-r` removes the duplicates instead. `-d`
   enables optical-duplicate detection at a pixel distance (cluster coordinates
   are parsed from Illumina read names) and reports the optical subset in the
@@ -236,7 +257,8 @@ kira-bam ampliconstats [--primers|--intervals] [--metrics] [-m INT] [-d INT] [-q
   from means and reports `NA` for an empty denominator. Filtering is unchanged.
   If SEQ itself is absent, coverage counts the span but omits the missing
   observations from mean base quality. Depth and pileup use Q0 for that case.
-- **`bedcov`** — appends one coverage column per input BAM to each BED interval.
+- **`bedcov`** — preserves each BED data row, including extra and empty
+  fields, then appends one coverage column per input BAM in argument order.
 - **`samples`** — lists the `SM:` values found in `@RG` headers, one row per
   sample; `-X` prints one row per `@RG` instead.
 - **`ampliconstats`** reads BED6 panels in primer order. Consecutive `+`
@@ -320,8 +342,10 @@ kira-bam ampliconclip -b primers.bed -o out.bam [--hard-clip] [--strand] [--both
   argument here, indexed with `.fai`). The default follows SAMtags. Only
   equal A/C/G/T bases and explicit query `=` count as matches. For samtools
   1.25 behavior, `--samtools-compat` also matches identical non-N ambiguity
-  codes such as R/R. `-b` writes BAM. `-e` is accepted for
-  samtools compatibility but is currently a no-op.
+  codes such as R/R. `-b` writes BAM. `-e` (`--use-equals`) replaces matching
+  aligned bases in SEQ with `=` using the selected profile. Inserted and
+  soft-clipped bases and QUAL are unchanged. The former placeholder spelling
+  `--extended-baq` is rejected. This command does not adjust BAQ.
 - **`ampliconclip`** clips the read's 5' end by default with a tolerance
   of 5 bases. Use `--both-ends`, `--tolerance N` and `--strand` (BED6) to
   adjust matching. The primer index accepts arbitrary input order.
@@ -354,6 +378,8 @@ can reconstruct the missing information from uniquely identified primary
 mates in the slice. An unresolved mapped mate requires complete tags.
 Use `mark_duplicates_in_memory_strict` for the CLI input contract.
 `calmd::run_with_profile` selects the ambiguity rules explicitly.
+The existing `CalmdArgs.extended_baq` field now implements `-e`.
+`fixmate::run_with_profile` exposes the mate compatibility mode.
 
 Use `io::try_encode_records_into` for all-or-error batch encoding. Rejections
 return `RecordEncodeError` with the read name and underlying error. The
@@ -373,22 +399,30 @@ structs or `PileupObs` directly must account for their new fields.
 Unit tests (including a `proptest` that pins the AVX2 quality-sum to its scalar
 reference across the full byte domain) run with a plain `cargo test`.
 
-`tests/golden.rs` cross-checks `kira-bam` against a real `samtools`. Fixtures are
-embedded as SAM text and built to BAM with samtools at run time, so the suite is
-self-contained — just point it at a samtools binary:
+The CI compatibility job builds samtools 1.25 and its bundled HTSlib
+from a checksum-pinned archive. It verifies both versions and requires the
+external comparisons to run. To reproduce the matrix locally, run
 
 ```bash
-KIRA_BAM_SAMTOOLS=/path/to/samtools cargo test --release
+KIRA_BAM_SAMTOOLS=/path/to/samtools cargo test --locked --workspace --tests -- --nocapture
 ```
 
-It requires agreement on: `view`/`flagstat`/`idxstats` (byte-identical);
-`view -b`, `sort`, and `merge` (identical decoded body). Sort order is a
-byte-for-byte contract with samtools, ties included — coordinate sorts on
-`(tid, pos, reverse-strand)` with input-stable ties, and `-n` uses natural
-(`strnum`) qname order with a READ1/READ2 tie-break. `markdup` must flag the same
-duplicate set (via the standard `fixmate -m | sort` prep), `calmd` the same MD/NM
-values, and a CRAM round-trip must preserve the mandatory fields. Without
-`KIRA_BAM_SAMTOOLS` the golden tests skip, so `cargo test` stays green anywhere.
+Without that variable, local tests can skip the external comparisons.
+The matrix checks mate fields and tags, duplicate flags per read end,
+all 240 BAM query/reference code combinations for MD/NM, depth at each
+position, pileup markup and qualities, FASTQ sequence and quality orientation,
+and BED columns. It compares indexed BAI/CSI queries with a sequential scan,
+resolves merged reads to their reference and read group, and compares
+library and CLI sorting and duplicate marking across thread counts,
+memory budgets and temporary runs.
+
+CRAM tests cross-decode both writers using a local reference. They compare
+stored auxiliary fields independently of order. CRAM omits unmapped MAPQ, which both readers report as zero.
+The current noodles encoder can expose duplicate identical RG values in
+samtools output. The comparison accepts identical copies only. To retain
+MD/NM when transferring files from samtools, encode with
+`--output-fmt-option store_md=1 --output-fmt-option store_nm=1`.
+The native reader returns stored tags and does not synthesize omitted MD/NM.
 
 An optional `KIRA_BAM_FIXTURES=/path/to/bams` folds a directory of real-world
 BAMs into the `view`/`flagstat` comparisons.

@@ -48,3 +48,50 @@ fn bedcov_rejects_invalid_rows_and_reports_zero_for_empty_intervals() {
         assert!(String::from_utf8_lossy(&result.stderr).contains("regions.bed: line 2"));
     }
 }
+
+#[test]
+fn bedcov_appends_counts_after_all_original_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let sam = dir.path().join("input.sam");
+    let bam = dir.path().join("input.bam");
+    let bed = dir.path().join("regions.bed");
+    let second = dir.path().join("second.bam");
+    std::fs::write(&bed, "r\t00\t4\tfeature A\t0\t+\t4\t5\t\nr\t2\t3\t\t77\t-").unwrap();
+    let exe = env!("CARGO_BIN_EXE_kira-bam");
+    for (out, pos) in [(&bam, 1), (&second, 4)] {
+        std::fs::write(&sam, format!("@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:r\tLN:8\nread\t0\tr\t{pos}\t60\t4M\t*\t0\t0\tACGT\tIIII\n")).unwrap();
+        assert!(
+            Command::new(exe)
+                .args(["view", "-b", "-o"])
+                .args([out, &sam])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new(exe)
+                .arg("index")
+                .arg(out)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let run = |tool: &std::ffi::OsStr| {
+        let out = Command::new(tool)
+            .arg("bedcov")
+            .args([&bed, &bam, &second])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        out.stdout
+    };
+    let out = run(exe.as_ref());
+    assert_eq!(
+        out,
+        b"r\t00\t4\tfeature A\t0\t+\t4\t5\t\t4\t1\nr\t2\t3\t\t77\t-\t1\t0\n"
+    );
+    if let Some(st) = std::env::var_os("KIRA_BAM_SAMTOOLS") {
+        assert_eq!(out, run(&st));
+    }
+}

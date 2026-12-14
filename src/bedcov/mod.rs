@@ -12,7 +12,7 @@ use crate::cli::BedcovArgs;
 use crate::io::BufferedOutput;
 
 pub fn run(args: BedcovArgs) -> Result<()> {
-    let intervals = bed::read(&args.bed)?;
+    let intervals = bed::read_with(&args.bed, |interval, line| (interval, line))?;
     let mut out = BufferedOutput::create(args.output.as_deref())?;
 
     // Open each input once. Reopening per interval meant a file open, a header
@@ -28,8 +28,8 @@ pub fn run(args: BedcovArgs) -> Result<()> {
     // not a silent column of zeros repeated per interval.
     let mut warned: HashSet<(usize, String)> = HashSet::new();
 
-    for iv in &intervals {
-        write!(out, "{}\t{}\t{}", iv.chrom, iv.start, iv.end)?;
+    for (iv, line) in &intervals {
+        write!(out, "{line}")?;
         for (i, src) in sources.iter_mut().enumerate() {
             if !src.has_reference(&iv.chrom) {
                 if warned.insert((i, iv.chrom.clone())) {

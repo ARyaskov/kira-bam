@@ -11,6 +11,13 @@ pub(crate) struct Interval {
 }
 
 pub(crate) fn read(path: &std::path::Path) -> Result<Vec<Interval>> {
+    read_with(path, |interval, _| interval)
+}
+
+pub(crate) fn read_with<T>(
+    path: &std::path::Path,
+    keep: impl Fn(Interval, String) -> T,
+) -> Result<Vec<T>> {
     let f = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let r = BufReader::new(f);
     let mut out = Vec::new();
@@ -24,7 +31,7 @@ pub(crate) fn read(path: &std::path::Path) -> Result<Vec<Interval>> {
         {
             continue;
         }
-        out.push(parse_interval(&line).with_context(location)?);
+        out.push(keep(parse_interval(&line).with_context(location)?, line));
     }
     Ok(out)
 }

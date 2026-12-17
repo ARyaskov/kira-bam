@@ -152,6 +152,7 @@ pub struct ActiveRead {
 impl ActiveRead {
     /// The transient observation at reference offset `off` (0-based from the
     /// read's start), or `None` when no run covers it or the base fails `-Q`.
+    #[inline]
     fn observe(&mut self, off: usize, min_baseq: u8) -> Option<PileupObs> {
         while self
             .runs
@@ -314,14 +315,29 @@ impl PileupIter {
 
     /// Write the next column into `col` (cleared first), returning its position.
     pub fn next_column_into(&mut self, col: &mut Vec<PileupObs>) -> Result<Option<(usize, usize)>> {
-        self.next_column_with(col, |_, _, _| Ok(()))
+        let next = self.advance_with(|_, _, _| Ok(()))?;
+        if let Some((_, pos)) = next {
+            col.clear();
+            col.extend(self.observations(pos));
+        }
+        Ok(next)
+    }
+
+    /// Visit the current column before the next advance. Streaming consumers
+    /// can render it directly and skip observations outside requested regions.
+    #[inline]
+    pub(crate) fn observations(&mut self, pos: usize) -> impl Iterator<Item = PileupObs> + '_ {
+        debug_assert_eq!(pos + 1, self.current_pos);
+        let min_baseq = self.min_baseq;
+        self.active
+            .iter_mut()
+            .filter_map(move |read| read.observe(pos.checked_sub(read.ref_start)?, min_baseq))
     }
 
     /// Adjust each admitted read once, before resolving overlapping mates and
     /// before any observations are filtered by base quality.
-    pub(crate) fn next_column_with(
+    pub(crate) fn advance_with(
         &mut self,
-        col: &mut Vec<PileupObs>,
         mut adjust: impl FnMut(usize, &RecordBuf, &mut ActiveRead) -> Result<()>,
     ) -> Result<Option<(usize, usize)>> {
         loop {
@@ -477,20 +493,6 @@ impl PileupIter {
             };
             let pos = self.current_pos;
             self.current_pos += 1;
-
-            col.clear();
-            for a in &mut self.active {
-                let offset = pos as i64 - a.ref_start as i64;
-                if offset >= 0 {
-                    // Deletions (`*`) and reference skips (`>`/`<`) are
-                    // observations too: they count toward depth and render in
-                    // the column, exactly like htslib's pileup. Only the
-                    // filtered sentinel is dropped.
-                    if let Some(obs) = a.observe(offset as usize, self.min_baseq) {
-                        col.push(obs);
-                    }
-                }
-            }
 
             // Reads cover this position. When every observation failed `-Q`
             // the column stays empty and the caller renders samtools' `0 * *`

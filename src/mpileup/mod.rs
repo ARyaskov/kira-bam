@@ -163,8 +163,8 @@ pub(crate) fn run_with_options(
                 .with_mpileup_filters(count_orphans, args.max_depth),
         );
     }
-    // Column buffer per input, reused across positions.
-    let mut cols: Vec<Vec<PileupObs>> = vec![Vec::new(); n];
+    // Only encoded bases and qualities for the current sample are buffered.
+    let mut sample = SampleBuffer::default();
     // The position each input currently stands on, in union tid space.
     let mut heads: Vec<Option<(usize, usize)>> = Vec::with_capacity(n);
     let mut adjustment = args.baq.then(|| Adjustment {
@@ -177,7 +177,6 @@ pub(crate) fn run_with_options(
             &mut iters[i],
             &tid_maps[i],
             &inputs[i],
-            &mut cols[i],
             adjustment.as_mut().zip(refs.as_mut()),
         )?);
     }
@@ -235,9 +234,16 @@ pub(crate) fn run_with_options(
             push_number(&mut row, mpos);
             row.push(b'\t');
             row.push(ref_base.unwrap_or(b'N'));
-            for (col, head) in cols.iter().zip(&heads) {
+            for (it, head) in iters.iter_mut().zip(&heads) {
                 if *head == Some(key) {
-                    write_sample(&mut row, ref_base, refs.as_mut(), name, mpos, col)?;
+                    sample.write(
+                        &mut row,
+                        ref_base,
+                        refs.as_mut(),
+                        name,
+                        mpos,
+                        it.observations(mpos),
+                    )?;
                 } else {
                     row.extend_from_slice(b"\t0\t*\t*");
                 }
@@ -249,14 +255,13 @@ pub(crate) fn run_with_options(
 
         // Advance every input standing on this position — whether or not the
         // row was emitted — or the sweep stalls on that input.
-        for (((head, col), it), (map, input)) in heads
+        for ((head, it), (map, input)) in heads
             .iter_mut()
-            .zip(cols.iter_mut())
             .zip(iters.iter_mut())
             .zip(tid_maps.iter().zip(inputs))
         {
             if *head == Some(key) {
-                *head = next_col(it, map, input, col, adjustment.as_mut().zip(refs.as_mut()))?;
+                *head = next_col(it, map, input, adjustment.as_mut().zip(refs.as_mut()))?;
             }
         }
     }
@@ -288,10 +293,9 @@ fn next_col(
     it: &mut PileupIter,
     map: &[Option<usize>],
     input: &Path,
-    col: &mut Vec<PileupObs>,
     mut adjustment: Option<(&mut Adjustment<'_>, &mut RefCache)>,
 ) -> Result<Option<(usize, usize)>> {
-    it.next_column_with(col, |tid, record, read| {
+    it.advance_with(|tid, record, read| {
         if let Some((baq, cache)) = &mut adjustment {
             let id = map
                 .get(tid)
@@ -318,116 +322,143 @@ fn next_col(
     .transpose()
 }
 
-/// One sample's `depth bases quals` triplet with the samtools positional
-/// markup: `^`+MAPQ at the read's first covered position, `$` at its last,
-/// `.`/`,` when the base matches the reference (only decidable with `-f`)
-/// against `ACGTN`/`acgtn` letters otherwise, `*` for deletions, `>`/`<` for
-/// reference skips and `+N<seq>`/`-N` indel text after the aligned base they
-/// follow — a compound I+D renders `+N<ins>-N<del>`, insertion first. With
-/// `-f` the deletion markup carries the real deleted reference bases
-/// (`N` filler without one); lowercase on the reverse strand throughout.
-/// Marker and indel bytes take no observation slots: the depth count is the
-/// column's observation count. The depth limit is applied when reads enter
-/// the sweep, before filtering observations by quality.
-fn write_sample(
-    out: &mut Vec<u8>,
-    ref_base: Option<u8>,
-    mut refs: Option<&mut RefCache>,
-    name: &str,
-    pos: usize,
-    col: &[PileupObs],
-) -> Result<()> {
-    if col.is_empty() {
-        // Reads cover the position but every observation failed `-Q` (or the
-        // column is otherwise empty): samtools' `0 * *` sentinel row.
-        out.extend_from_slice(b"\t0\t*\t*");
-        return Ok(());
-    }
-    out.push(b'\t');
-    push_number(out, col.len());
-    out.push(b'\t');
-    for o in col {
-        // Read-start marker with the MAPQ byte, before the base character —
-        // samtools caps the rendered MAPQ at 126 (MAPQ 93+).
-        if o.is_start {
-            out.push(b'^');
-            out.push(o.mapq.saturating_add(33).min(126));
-        }
-        match o.kind {
-            ObsKind::Base => {
-                // SEQ is reference-forward; only case changes with strand. A
-                // SAM `=` base (BAM nibble 0) is a reference match by
-                // definition: samtools renders it `.`/`,` with or without
-                // `-f`.
-                let c = if o.base == b'='
-                    || ref_base.is_some_and(|rb| o.base.eq_ignore_ascii_case(&rb))
-                {
-                    if o.reverse { b',' } else { b'.' }
-                } else if o.reverse {
-                    o.base.to_ascii_lowercase()
-                } else {
-                    o.base.to_ascii_uppercase()
-                };
-                out.push(c);
+#[derive(Default)]
+struct SampleBuffer {
+    bases: Vec<u8>,
+    qualities: Vec<u8>,
+}
+
+impl SampleBuffer {
+    /// One sample's `depth bases quals` triplet with the samtools positional
+    /// markup: `^`+MAPQ at the read's first covered position, `$` at its last,
+    /// `.`/`,` when the base matches the reference (only decidable with `-f`)
+    /// against `ACGTN`/`acgtn` letters otherwise, `*` for deletions, `>`/`<` for
+    /// reference skips and `+N<seq>`/`-N` indel text after the aligned base they
+    /// follow. A compound I+D renders `+N<ins>-N<del>`, insertion first. With
+    /// `-f` the deletion markup carries the real deleted reference bases
+    /// (`N` filler without one); lowercase on the reverse strand throughout.
+    /// Marker and indel bytes take no observation slots: the depth count is the
+    /// column's observation count. The depth limit is applied when reads enter
+    /// the sweep, before filtering observations by quality.
+    fn write(
+        &mut self,
+        row: &mut Vec<u8>,
+        ref_base: Option<u8>,
+        mut refs: Option<&mut RefCache>,
+        name: &str,
+        pos: usize,
+        mut col: impl Iterator<Item = PileupObs>,
+    ) -> Result<()> {
+        let out = &mut self.bases;
+        out.clear();
+        self.qualities.clear();
+        // Drive the filter and encoder together so the iterator does not
+        // have to return an owned observation from next() for each base.
+        col.try_for_each(|o| -> Result<()> {
+            self.qualities.push(o.qual.saturating_add(33).min(126));
+            // Read-start marker with the MAPQ byte before the base character.
+            // samtools caps the rendered MAPQ at 126 (MAPQ 93+).
+            if o.is_start {
+                out.push(b'^');
+                out.push(o.mapq.saturating_add(33).min(126));
             }
-            // Deletions print `*` on both strands by default (samtools'
-            // `--reverse-del` `#` is not implemented).
-            ObsKind::Deletion => {
-                out.push(b'*');
-            }
-            // The skip character was chosen at decode time by strand.
-            ObsKind::RefSkip => {
-                out.push(o.base);
-            }
-        }
-        // htslib renders a compound I+D on one entry as `+N<seq>-N<seq>`,
-        // insertion first (bam_plp_insertion_mod: cigar 1M2I1D gives
-        // `T+2AA-1C` style output).
-        if let Some(seq) = &o.ins {
-            out.push(b'+');
-            push_number(out, seq.len());
-            for &b in seq.iter() {
-                out.push(if o.reverse {
-                    b.to_ascii_lowercase()
-                } else {
-                    b.to_ascii_uppercase()
-                });
-            }
-        }
-        if let Some(len) = o.del_len {
-            out.push(b'-');
-            push_number(out, len);
-            // With `-f` the deleted reference bases print from the reference,
-            // one per deleted base starting right after this column (samtools
-            // 1.25 bam_plcmd.c: `ref[pos+i]`, `N` filler past the contig
-            // end); without one it is all `N` — the man page's `-3NNN` case.
-            let begin = out.len();
-            let mut copied = 0;
-            if let Some(cache) = refs.as_deref_mut() {
-                while copied < len {
-                    let Some(bases) = cache.bases_from(name, pos + copied)? else {
-                        break;
+            match o.kind {
+                ObsKind::Base => {
+                    // SEQ is reference-forward; only case changes with strand. A
+                    // SAM `=` base (BAM nibble 0) is a reference match by
+                    // definition: samtools renders it `.`/`,` with or without
+                    // `-f`.
+                    let c = if o.base == b'='
+                        || ref_base.is_some_and(|rb| o.base.eq_ignore_ascii_case(&rb))
+                    {
+                        if o.reverse { b',' } else { b'.' }
+                    } else if o.reverse {
+                        o.base.to_ascii_lowercase()
+                    } else {
+                        o.base.to_ascii_uppercase()
                     };
-                    let count = bases.len().min(len - copied);
-                    out.extend_from_slice(&bases[..count]);
-                    copied += count;
+                    out.push(c);
+                }
+                // Deletions print `*` on both strands by default (samtools'
+                // `--reverse-del` `#` is not implemented).
+                ObsKind::Deletion => {
+                    out.push(b'*');
+                }
+                // The skip character was chosen at decode time by strand.
+                ObsKind::RefSkip => {
+                    out.push(o.base);
                 }
             }
-            out.resize(begin + len, b'N');
-            if o.reverse {
-                out[begin..].make_ascii_lowercase();
-            } else {
-                out[begin..].make_ascii_uppercase();
+            // htslib renders a compound I+D on one entry as `+N<seq>-N<seq>`,
+            // insertion first (bam_plp_insertion_mod: cigar 1M2I1D gives
+            // `T+2AA-1C` style output).
+            if o.ins.is_some() || o.del_len.is_some() {
+                write_indels(out, &o, refs.as_deref_mut(), name, pos)?;
             }
+            if o.is_end {
+                out.push(b'$');
+            }
+            Ok(())
+        })?;
+        // One quality per observation, irrespective of the markup in bases.
+        if self.qualities.is_empty() {
+            row.extend_from_slice(b"\t0\t*\t*");
+        } else {
+            row.push(b'\t');
+            push_number(row, self.qualities.len());
+            row.push(b'\t');
+            row.extend_from_slice(out);
+            row.push(b'\t');
+            row.extend_from_slice(&self.qualities);
         }
-        if o.is_end {
-            out.push(b'$');
+        Ok(())
+    }
+}
+
+fn write_indels(
+    out: &mut Vec<u8>,
+    o: &PileupObs,
+    refs: Option<&mut RefCache>,
+    name: &str,
+    pos: usize,
+) -> Result<()> {
+    if let Some(seq) = &o.ins {
+        out.push(b'+');
+        push_number(out, seq.len());
+        for &b in seq.iter() {
+            out.push(if o.reverse {
+                b.to_ascii_lowercase()
+            } else {
+                b.to_ascii_uppercase()
+            });
         }
     }
-    // Quality column; saturating because the 0xFF "quality unavailable"
-    // sentinel overflows a plain `+ 33`.
-    out.push(b'\t');
-    out.extend(col.iter().map(|o| o.qual.saturating_add(33).min(126)));
+    if let Some(len) = o.del_len {
+        out.push(b'-');
+        push_number(out, len);
+        // With `-f` the deleted reference bases print from the reference,
+        // one per deleted base starting right after this column (samtools
+        // 1.25 bam_plcmd.c: `ref[pos+i]`, `N` filler past the contig
+        // end). Without a reference, print only N bases.
+        let begin = out.len();
+        let mut copied = 0;
+        if let Some(cache) = refs {
+            while copied < len {
+                let Some(bases) = cache.bases_from(name, pos + copied)? else {
+                    break;
+                };
+                let count = bases.len().min(len - copied);
+                out.extend_from_slice(&bases[..count]);
+                copied += count;
+            }
+        }
+        out.resize(begin + len, b'N');
+        if o.reverse {
+            out[begin..].make_ascii_lowercase();
+        } else {
+            out[begin..].make_ascii_uppercase();
+        }
+    }
     Ok(())
 }
 

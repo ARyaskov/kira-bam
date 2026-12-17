@@ -244,3 +244,30 @@ fn windowed_reference_preserves_m5_gaps_and_deletions_across_two_boundaries() {
     assert!(String::from_utf8_lossy(&bad.stderr).contains("differs from FASTA checksum"));
     assert!(bad.stdout.is_empty());
 }
+
+#[test]
+fn streamed_samples_keep_quality_and_indel_markup_separate() {
+    let dir = tempfile::tempdir().unwrap();
+    let left = dir.path().join("left.sam");
+    let right = dir.path().join("right.sam");
+    std::fs::write(
+        &left,
+        format!("{HEADER}left\t0\tchr1\t1\t60\t1M2I2M\t*\t0\t0\tACGTT\tIII!J\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        &right,
+        format!("{HEADER}right\t16\tchr1\t1\t60\t2M\t*\t0\t0\tGT\t!F\n"),
+    )
+    .unwrap();
+    let actual = pileup(&right, &["-B", left.to_str().unwrap()]);
+    assert_eq!(
+        actual,
+        concat!(
+            "chr1\t1\tN\t1\t^]A+2CG\tI\t0\t*\t*\n",
+            "chr1\t2\tN\t0\t*\t*\t1\tt$\tF\n",
+            "chr1\t3\tN\t1\tT$\tJ\t0\t*\t*\n",
+        )
+        .as_bytes()
+    );
+}

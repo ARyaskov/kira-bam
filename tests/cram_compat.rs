@@ -72,10 +72,6 @@ fn alignments(sam: &str) -> Vec<Vec<String>> {
             assert!(fields.len() >= 11, "{line}");
             let mut tags = fields.split_off(11);
             tags.sort_unstable();
-            // noodles-cram 0.102.0 emits RG both as a data series and as an
-            // auxiliary field. Accept the identical copies when comparing
-            // biological content. Conflicting values still fail comparison.
-            tags.dedup_by(|a, b| a.starts_with("RG:Z:") && a == b);
             fields.extend(tags);
             fields
         })

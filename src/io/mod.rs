@@ -520,7 +520,7 @@ impl CramSource {
                     slice.decode_blocks().context("decode CRAM slice blocks")?;
                 let records = slice
                     .records(
-                        self.repository.clone(),
+                        &self.repository,
                         header,
                         &compression_header,
                         &core_data_src,
@@ -528,7 +528,7 @@ impl CramSource {
                     )
                     .context("decode CRAM slice records")?;
                 for record in &records {
-                    let mut converted = RecordBuf::try_from_alignment_record(header, record)
+                    let mut converted = RecordBuf::try_from_alignment_record(header, &record)
                         .context("convert CRAM record")?;
                     // A slice can link mates across references. Computing a
                     // span from their local positions gives a meaningless TLEN.
@@ -1192,7 +1192,7 @@ impl BamWriter {
                 sink.flush().context("flush BAM output")?;
             }
             WriterImpl::BamMt(w) => {
-                let mut mt = w.into_inner();
+                let mt = w.into_inner();
                 let mut sink = mt.finish().context("write BGZF EOF block to BAM output")?;
                 sink.flush().context("flush BAM output")?;
             }

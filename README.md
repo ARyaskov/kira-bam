@@ -368,6 +368,10 @@ while reader.read_record_buf(&mut rec)? {
 writer.finish()?;
 ```
 
+The public header and record types use `noodles-sam` 0.96. Rust callers
+that also depend on noodles directly must use compatible versions or pass
+SAM, BAM or CRAM through the streaming interface.
+
 File outputs from `BamWriter::create` become visible at their destination
 after `finish()`. For embedded sorting, the in-memory API can run inside a
 caller-owned Rayon pool via `ThreadPool::install`. The CLI creates a local

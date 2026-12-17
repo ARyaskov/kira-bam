@@ -99,3 +99,29 @@ fn a_regional_query_uses_spanning_reads_and_zero_fills_only_participating_refere
     );
     assert!(pileup(&bam, &["-B", "-a", "-r", "chr1:11-15"]).is_empty());
 }
+
+#[test]
+fn overlapping_deletions_penalize_mate_bases_and_resynchronize() {
+    let dir = tempfile::tempdir().unwrap();
+    let sam = dir.path().join("deletions.sam");
+    std::fs::write(
+        &sam,
+        format!(
+            "{HEADER}{}",
+            concat!(
+                "pair\t99\tchr1\t1\t60\t8M\t=\t2\t9\tAAAAAAAA\tIIIIIIII\n",
+                "pair\t147\tchr1\t2\t60\t2M2D4M\t=\t1\t-9\tAAAAAA\tIIIIII\n",
+                "other\t99\tchr1\t11\t60\t4M1D3M\t=\t12\t9\tAAAAAAA\tIIIIIII\n",
+                "other\t147\tchr1\t12\t60\t2M1D5M\t=\t11\t-9\tAAAAAAA\tIIIIIII\n",
+            )
+        ),
+    )
+    .unwrap();
+    let adjusted = String::from_utf8(pileup(&sam, &["-Q0"])).unwrap();
+    assert!(adjusted.contains("4\tN\t2\tA*\tA!\nchr1\t5\tN\t2\tA*\tA!\n"));
+    assert!(
+        adjusted.contains("14\tN\t2\tA-1N*\t!q\nchr1\t15\tN\t2\t*a\t!q\nchr1\t16\tN\t2\tAa\t!I\n")
+    );
+    let unadjusted = String::from_utf8(pileup(&sam, &["-Q0", "-x"])).unwrap();
+    assert!(unadjusted.contains("4\tN\t2\tA*\tII\n"));
+}

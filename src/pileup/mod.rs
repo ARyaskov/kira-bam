@@ -495,9 +495,71 @@ impl PileupIter {
     }
 }
 
+/// A monotone cursor over aligned query bases. Deletions and reference
+/// skips both advance the reference, but only deletions penalize the mate.
+struct AlignedBases<'a> {
+    runs: &'a [Run],
+    origin: usize,
+    index: usize,
+}
+
+struct AlignedBase {
+    pos: usize,
+    query: usize,
+    after_deletion: bool,
+}
+
+impl<'a> AlignedBases<'a> {
+    fn new(runs: &'a [Run], origin: usize) -> Self {
+        Self {
+            runs,
+            origin,
+            index: 0,
+        }
+    }
+
+    fn seek(&mut self, target: usize) -> Option<AlignedBase> {
+        while let Some(run) = self.runs.get(self.index) {
+            let start = self.origin + run.start;
+            let pos = start.max(target);
+            if let RunKind::Match { base_off } = run.kind
+                && pos - start < run.len
+            {
+                let after_deletion = self.index > 0
+                    && matches!(self.runs[self.index - 1].kind, RunKind::Del { .. })
+                    && self.runs[self.index - 1].end_ins.is_none();
+                return Some(AlignedBase {
+                    pos,
+                    query: base_off + (pos - start),
+                    after_deletion,
+                });
+            }
+            self.index += 1;
+        }
+        None
+    }
+
+    fn cross_deletion(
+        &mut self,
+        mut base: AlignedBase,
+        stop: usize,
+        qual: &mut [u8],
+        keep: bool,
+    ) -> Option<AlignedBase> {
+        while base.pos < stop {
+            let q = &mut qual[base.query];
+            *q = if keep { overlap_penalty(*q) } else { 0 };
+            base = self.seek(base.pos + 1)?;
+        }
+        Some(base)
+    }
+}
+
+fn overlap_penalty(q: u8) -> u8 {
+    (u16::from(q) * 4 / 5) as u8
+}
+
 fn adjust_overlap(left: &mut ActiveRead, right: &mut ActiveRead, name: &[u8]) {
-    let start = right.ref_start;
-    let end = left.end.min(right.end);
     // Use the same deterministic name hash as htslib for equal-quality ties.
     let hash = name.iter().fold(0u32, |hash, &byte| {
         hash.wrapping_mul(31).wrapping_add(u32::from(byte))
@@ -509,51 +571,43 @@ fn adjust_overlap(left: &mut ActiveRead, right: &mut ActiveRead, name: &[u8]) {
     let hash = hash.wrapping_add(!(hash << 11));
     let prefer_left = (hash ^ (hash >> 16)) & 1 != 0;
 
-    let left_origin = left.ref_start;
-    let mut left_runs = left
-        .runs
-        .iter()
-        .filter(|r| matches!(r.kind, RunKind::Match { .. }))
-        .peekable();
-    let mut right_runs = right
-        .runs
-        .iter()
-        .filter(|r| matches!(r.kind, RunKind::Match { .. }))
-        .peekable();
-    while let (Some(l), Some(r)) = (left_runs.peek(), right_runs.peek()) {
-        let (RunKind::Match { base_off: li }, RunKind::Match { base_off: ri }) = (&l.kind, &r.kind)
-        else {
-            unreachable!("only match runs are visited");
-        };
-        let ls = left_origin + l.start;
-        let rs = start + r.start;
-        let le = ls + l.len - 1;
-        let re = rs + r.len - 1;
-        for position in ls.max(rs).max(start)..=le.min(re).min(end) {
-            let a = li + position - ls;
-            let b = ri + position - rs;
-            let (Some(lq), Some(rq)) = (left.qual.get_mut(a), right.qual.get_mut(b)) else {
+    let mut lhs = AlignedBases::new(&left.runs, left.ref_start);
+    let mut rhs = AlignedBases::new(&right.runs, right.ref_start);
+    let mut target = right.ref_start;
+    while let (Some(mut a), Some(mut b)) = (lhs.seek(target), rhs.seek(target)) {
+        // HTSlib advances the shared coordinate before catching up the
+        // shorter side. Adjacent deletions can make that side jump past
+        // its mate, so keep the original target for the next iteration.
+        target = a.pos.max(b.pos) + 1;
+        if a.pos != b.pos {
+            if a.pos < b.pos && b.after_deletion {
+                let Some(next) = lhs.cross_deletion(a, b.pos, &mut left.qual, prefer_left) else {
+                    break;
+                };
+                a = next;
+            } else if b.pos < a.pos && a.after_deletion {
+                let Some(next) = rhs.cross_deletion(b, a.pos, &mut right.qual, !prefer_left) else {
+                    break;
+                };
+                b = next;
+            } else {
                 continue;
-            };
-            let same = left.seq[a].eq_ignore_ascii_case(&right.seq[b]);
-            let use_left = if same || *lq == *rq {
-                prefer_left
-            } else {
-                *lq > *rq
-            };
-            let quality = if same {
-                lq.saturating_add(*rq).min(200)
-            } else {
-                (u16::from((*lq).max(*rq)) * 4 / 5) as u8
-            };
-            (*lq, *rq) = if use_left { (quality, 0) } else { (0, quality) };
+            }
         }
-        if le <= re {
-            left_runs.next();
-        }
-        if re <= le {
-            right_runs.next();
-        }
+        let lq = &mut left.qual[a.query];
+        let rq = &mut right.qual[b.query];
+        let same = left.seq[a.query].eq_ignore_ascii_case(&right.seq[b.query]);
+        let use_left = if same || *lq == *rq {
+            prefer_left
+        } else {
+            *lq > *rq
+        };
+        let quality = if same {
+            lq.saturating_add(*rq).min(200)
+        } else {
+            overlap_penalty((*lq).max(*rq))
+        };
+        (*lq, *rq) = if use_left { (quality, 0) } else { (0, quality) };
     }
 }
 

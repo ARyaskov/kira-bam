@@ -202,3 +202,45 @@ fn missing_sequence_in_an_overlap_keeps_the_other_mate_unchanged() {
         );
     }
 }
+
+#[test]
+fn windowed_reference_preserves_m5_gaps_and_deletions_across_two_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let fasta = dir.path().join("windows.fa");
+    let sam = dir.path().join("windows.sam");
+    let bases = "aCgTt".repeat(26_225);
+    let lines = bases
+        .as_bytes()
+        .chunks(61)
+        .collect::<Vec<_>>()
+        .join(&b"\r\n"[..]);
+    let mut reference = b">chr1\r\n".to_vec();
+    reference.extend_from_slice(&lines);
+    std::fs::write(&fasta, &reference).unwrap();
+    std::fs::write(
+        &sam,
+        concat!(
+            "@HD\tVN:1.6\tSO:coordinate\n",
+            "@SQ\tSN:chr1\tLN:131125\tM5:4c9d99a8e0363571930ca198b4873a98\n",
+            "read\t16\tchr1\t65535\t60\t1M65538D1M\t*\t0\t0\tTT\tII\n",
+        ),
+    )
+    .unwrap();
+    let flags = ["-B", "-a", "-f", fasta.to_str().unwrap()];
+    let rows = String::from_utf8(pileup(&sam, &flags)).unwrap();
+    assert_eq!(rows.lines().count(), bases.len());
+    for (row, base) in rows.lines().zip(bases.as_bytes()) {
+        assert_eq!(row.split('\t').nth(2).unwrap().as_bytes(), &[*base]);
+    }
+    let deleted = bases[65_535..131_073].to_ascii_lowercase();
+    assert!(rows.contains(&format!("65535\tt\t1\t^],-65538{deleted}\tI\n")));
+    assert!(rows.ends_with("131125\tt\t0\t*\t*\n"));
+
+    // Even an uncovered change in the final partial window invalidates M5.
+    *reference.last_mut().unwrap() = b'A';
+    std::fs::write(&fasta, reference).unwrap();
+    let bad = cli().arg("mpileup").args(flags).arg(&sam).output().unwrap();
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("differs from FASTA checksum"));
+    assert!(bad.stdout.is_empty());
+}

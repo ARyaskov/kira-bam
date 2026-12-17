@@ -6,7 +6,7 @@ use bstr::{BStr, BString, ByteSlice};
 use noodles_core::Region;
 use noodles_sam::{Header, header::record::value::map::reference_sequence::tag::MD5_CHECKSUM};
 
-use crate::dict::md5_of;
+use crate::dict::{ReferenceMd5, md5_of};
 use crate::faidx::RefCache;
 
 #[derive(Default)]
@@ -100,10 +100,17 @@ impl ReferenceDictionary {
             let fasta_name = std::str::from_utf8(name)?;
             expected.check_length(name.as_bstr(), fasta.reference_length(fasta_name))?;
             if expected.checksum.is_some() {
-                let seq = fasta
-                    .sequence(fasta_name)?
-                    .with_context(|| format!("@SQ {name}: missing from reference FASTA"))?;
-                expected.check_checksum(name.as_bstr(), seq)?;
+                // M5 covers the entire contig, even for a regional query.
+                let mut digest = ReferenceMd5::new();
+                let mut start = 0;
+                while start < expected.length {
+                    let bases = fasta
+                        .bases_from(fasta_name, usize::try_from(start)?)?
+                        .with_context(|| format!("@SQ {name}: missing from reference FASTA"))?;
+                    digest.update(bases);
+                    start += bases.len() as u64;
+                }
+                expected.check_checksum(name.as_bstr(), &digest.finish())?;
             }
         }
         self.warn_unverified(command);
@@ -133,7 +140,7 @@ impl ReferenceDictionary {
             ensure!(matches.next().is_none(), "duplicate FASTA reference {name}");
             if expected.checksum.is_some() {
                 let seq = fasta.query(&Region::new(name.clone(), ..))?;
-                expected.check_checksum(name.as_bstr(), seq.sequence().as_ref())?;
+                expected.check_checksum(name.as_bstr(), &md5_of(seq.sequence().as_ref()))?;
             }
         }
         self.warn_unverified(command);
@@ -152,9 +159,8 @@ impl Reference {
         Ok(())
     }
 
-    fn check_checksum(&self, name: &BStr, sequence: &[u8]) -> Result<()> {
+    fn check_checksum(&self, name: &BStr, actual: &str) -> Result<()> {
         if let Some(checksum) = &self.checksum {
-            let actual = md5_of(sequence);
             ensure!(
                 checksum.eq_ignore_ascii_case(actual.as_bytes()),
                 "@SQ {name}: M5 {checksum} differs from FASTA checksum {actual}"

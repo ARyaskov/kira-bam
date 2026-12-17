@@ -37,8 +37,9 @@ pub fn run(args: DictArgs) -> Result<()> {
 
 /// SAM M5 hashes uppercase printable ASCII, ignoring spaces and line endings.
 pub(crate) fn md5_of(seq: &[u8]) -> String {
-    let digest = md5_reference(seq);
-    hex_lower(&digest)
+    let mut digest = ReferenceMd5::new();
+    digest.update(seq);
+    digest.finish()
 }
 
 fn hex_lower(bytes: &[u8]) -> String {
@@ -51,7 +52,54 @@ fn hex_lower(bytes: &[u8]) -> String {
 }
 
 // --- Tiny MD5 (RFC 1321) implementation. Vetted enough for SAM M5 tag. ---
-fn md5_reference(input: &[u8]) -> [u8; 16] {
+pub(crate) struct ReferenceMd5 {
+    state: [u32; 4],
+    block: [u8; 64],
+    length: u64,
+}
+
+impl ReferenceMd5 {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476],
+            block: [0; 64],
+            length: 0,
+        }
+    }
+
+    pub(crate) fn update(&mut self, input: &[u8]) {
+        let mut used = self.length as usize % 64;
+        for base in input.iter().filter(|base| base.is_ascii_graphic()) {
+            self.block[used] = base.to_ascii_uppercase();
+            used += 1;
+            self.length += 1;
+            if used == 64 {
+                process_block(&mut self.state, &self.block);
+                used = 0;
+            }
+        }
+    }
+
+    pub(crate) fn finish(mut self) -> String {
+        let used = self.length as usize % 64;
+        self.block[used..].fill(0);
+        self.block[used] = 0x80;
+        if used >= 56 {
+            process_block(&mut self.state, &self.block);
+            self.block.fill(0);
+        }
+        self.block[56..].copy_from_slice(&self.length.wrapping_mul(8).to_le_bytes());
+        process_block(&mut self.state, &self.block);
+        let mut out = [0u8; 16];
+        for (dest, word) in out.chunks_exact_mut(4).zip(self.state) {
+            dest.copy_from_slice(&word.to_le_bytes());
+        }
+        hex_lower(&out)
+    }
+}
+
+fn process_block(state: &mut [u32; 4], chunk: &[u8; 64]) {
+    let [a0, b0, c0, d0] = *state;
     let s = [
         7u32, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20,
         5, 9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6,
@@ -123,77 +171,44 @@ fn md5_reference(input: &[u8]) -> [u8; 16] {
         0x2ad7d2bb,
         0xeb86d391,
     ];
-    let mut a0: u32 = 0x67452301;
-    let mut b0: u32 = 0xefcdab89;
-    let mut c0: u32 = 0x98badcfe;
-    let mut d0: u32 = 0x10325476;
-
-    let mut process_block = |chunk: &[u8; 64]| {
-        let mut m = [0u32; 16];
-        for i in 0..16 {
-            m[i] = u32::from_le_bytes([
-                chunk[i * 4],
-                chunk[i * 4 + 1],
-                chunk[i * 4 + 2],
-                chunk[i * 4 + 3],
-            ]);
-        }
-        let mut a = a0;
-        let mut b = b0;
-        let mut c = c0;
-        let mut d = d0;
-        for i in 0..64 {
-            let (f, g) = if i < 16 {
-                ((b & c) | (!b & d), i)
-            } else if i < 32 {
-                ((d & b) | (!d & c), (5 * i + 1) % 16)
-            } else if i < 48 {
-                (b ^ c ^ d, (3 * i + 5) % 16)
-            } else {
-                (c ^ (b | !d), (7 * i) % 16)
-            };
-            let temp = d;
-            d = c;
-            c = b;
-            b = b.wrapping_add(
-                a.wrapping_add(f)
-                    .wrapping_add(k[i])
-                    .wrapping_add(m[g])
-                    .rotate_left(s[i]),
-            );
-            a = temp;
-        }
-        a0 = a0.wrapping_add(a);
-        b0 = b0.wrapping_add(b);
-        c0 = c0.wrapping_add(c);
-        d0 = d0.wrapping_add(d);
-    };
-
-    let mut block = [0; 64];
-    let mut used = 0;
-    let mut length = 0u64;
-    for base in input.iter().filter(|base| base.is_ascii_graphic()) {
-        block[used] = base.to_ascii_uppercase();
-        used += 1;
-        length += 1;
-        if used == block.len() {
-            process_block(&block);
-            used = 0;
-        }
+    let mut m = [0u32; 16];
+    for i in 0..16 {
+        m[i] = u32::from_le_bytes([
+            chunk[i * 4],
+            chunk[i * 4 + 1],
+            chunk[i * 4 + 2],
+            chunk[i * 4 + 3],
+        ]);
     }
-    block[used..].fill(0);
-    block[used] = 0x80;
-    if used >= 56 {
-        process_block(&block);
-        block.fill(0);
+    let mut a = a0;
+    let mut b = b0;
+    let mut c = c0;
+    let mut d = d0;
+    for i in 0..64 {
+        let (f, g) = if i < 16 {
+            ((b & c) | (!b & d), i)
+        } else if i < 32 {
+            ((d & b) | (!d & c), (5 * i + 1) % 16)
+        } else if i < 48 {
+            (b ^ c ^ d, (3 * i + 5) % 16)
+        } else {
+            (c ^ (b | !d), (7 * i) % 16)
+        };
+        let temp = d;
+        d = c;
+        c = b;
+        b = b.wrapping_add(
+            a.wrapping_add(f)
+                .wrapping_add(k[i])
+                .wrapping_add(m[g])
+                .rotate_left(s[i]),
+        );
+        a = temp;
     }
-    block[56..].copy_from_slice(&length.wrapping_mul(8).to_le_bytes());
-    process_block(&block);
-
-    let mut out = [0u8; 16];
-    out[..4].copy_from_slice(&a0.to_le_bytes());
-    out[4..8].copy_from_slice(&b0.to_le_bytes());
-    out[8..12].copy_from_slice(&c0.to_le_bytes());
-    out[12..].copy_from_slice(&d0.to_le_bytes());
-    out
+    *state = [
+        a0.wrapping_add(a),
+        b0.wrapping_add(b),
+        c0.wrapping_add(c),
+        d0.wrapping_add(d),
+    ];
 }

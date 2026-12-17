@@ -315,6 +315,8 @@ fn parse_region(s: &str) -> (String, Option<u64>, Option<u64>) {
     }
 }
 
+const WINDOW_BASES: usize = 64 * 1024;
+
 /// Random-access FASTA backed by its `.fai`, caching one contig at a time.
 ///
 /// Coordinate-sorted input touches references in header order, so holding only
@@ -327,6 +329,9 @@ pub struct RefCache {
     names: std::collections::HashMap<String, usize>,
     /// Index into `entries` of the contig currently in `seq`.
     cached: Option<usize>,
+    /// Zero-based coordinate of seq[0]. Only mpileup -B uses partial contigs.
+    start: usize,
+    windowed: bool,
     /// Preserve FASTA soft masking for mpileup's reference column.
     preserve_case: bool,
     /// Cached contig without line endings.
@@ -352,14 +357,17 @@ impl RefCache {
             entries,
             names,
             cached: None,
+            start: 0,
+            windowed: false,
             preserve_case: false,
             seq: Vec::new(),
         })
     }
 
-    pub(crate) fn open_preserving_case(fasta: &std::path::Path) -> Result<Self> {
+    pub(crate) fn open_preserving_case(fasta: &std::path::Path, windowed: bool) -> Result<Self> {
         let mut cache = Self::open(fasta)?;
         cache.preserve_case = true;
+        cache.windowed = windowed;
         Ok(cache)
     }
 
@@ -375,35 +383,65 @@ impl RefCache {
         let Some(&idx) = self.names.get(name) else {
             return Ok(None);
         };
-        if self.cached != Some(idx) {
-            self.cached = None;
-            self.load(idx)?;
-            self.cached = Some(idx);
+        let length = self.entries[idx].length;
+        if self.cached != Some(idx) || self.start != 0 || self.seq.len() as u64 != length {
+            self.load(idx, 0, length)?;
         }
         Ok(Some(&self.seq))
     }
 
-    fn load(&mut self, idx: usize) -> Result<()> {
+    /// Nonempty suffix of the current window from zero-based `pos`, or
+    /// None outside the reference. Call again to cross a window boundary.
+    #[inline]
+    pub(crate) fn bases_from(&mut self, name: &str, pos: usize) -> Result<Option<&[u8]>> {
+        if let Some(idx) = self.cached
+            && pos.wrapping_sub(self.start) < self.seq.len()
+            && self.entries[idx].name == name
+        {
+            return Ok(Some(&self.seq[pos - self.start..]));
+        }
+        let Some(&idx) = self.names.get(name) else {
+            return Ok(None);
+        };
+        let length = self.entries[idx].length;
+        if pos as u64 >= length {
+            return Ok(None);
+        }
+        let (start, count) = if self.windowed {
+            let start = pos / WINDOW_BASES * WINDOW_BASES;
+            (start, (length - start as u64).min(WINDOW_BASES as u64))
+        } else {
+            (0, length)
+        };
+        self.load(idx, start, count)?;
+        Ok(Some(&self.seq[pos - start..]))
+    }
+
+    fn load(&mut self, idx: usize, start: usize, length: u64) -> Result<()> {
+        self.cached = None;
+        self.seq.clear();
+        self.start = start;
+        if length == 0 {
+            self.cached = Some(idx);
+            return Ok(());
+        }
         let FaiEntry {
-            length,
+            name,
             offset,
             line_blen,
             line_len,
             ..
-        } = self.entries[idx];
-        let name = self.entries[idx].name.clone();
-
-        self.seq.clear();
-        if length == 0 {
-            return Ok(());
-        }
-        if line_blen == 0 {
-            anyhow::bail!("{name}: .fai reports a line length of 0; the index is malformed");
-        }
-        // One contiguous read of the record's byte span beats a seek per line;
-        // the line terminators come out in the copy below.
-        let last = length - 1;
-        let span = (last / line_blen) * line_len + last % line_blen + 1;
+        } = &self.entries[idx];
+        let (line_blen, line_len) = (*line_blen, *line_len);
+        ensure!(
+            line_blen > 0,
+            "{name}: .fai reports a line length of 0; the index is malformed"
+        );
+        // Both endpoints lie inside the extent checked when reading the index.
+        let byte_offset = |pos: u64| offset + pos / line_blen * line_len + pos % line_blen;
+        let offset = byte_offset(start as u64);
+        let last = start as u64 + (length - 1);
+        let span = byte_offset(last) - offset + 1;
         self.seq.resize(usize::try_from(span)?, 0);
         self.file
             .seek(SeekFrom::Start(offset))
@@ -412,11 +450,13 @@ impl RefCache {
         // Move whole FASTA lines instead of branching on every base. Check
         // separators and the compacted sequence so a bad index cannot
         // silently shift a reference coordinate.
-        if self.preserve_case && line_blen < length && matches!(line_len - line_blen, 1 | 2) {
+        let first = line_blen - start as u64 % line_blen;
+        if self.preserve_case && first < length && matches!(line_len - line_blen, 1 | 2) {
             let bases = usize::try_from(line_blen)?;
             let stride = usize::try_from(line_len)?;
-            let mut dest = bases;
-            for src in (stride..self.seq.len()).step_by(stride) {
+            let mut dest = usize::try_from(first)?;
+            let next_line = dest + (stride - bases);
+            for src in (next_line..self.seq.len()).step_by(stride) {
                 ensure!(
                     matches!(&self.seq[src - (stride - bases)..src], b"\n" | b"\r\n"),
                     "{name}: line endings differ from .fai"
@@ -440,6 +480,33 @@ impl RefCache {
             self.seq.len() as u64 == length,
             "{name}: sequence length differs from .fai"
         );
+        self.cached = Some(idx);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_reads_stay_bounded_and_do_not_poison_a_full_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long.fa");
+        let bases = "aCgT".repeat(WINDOW_BASES);
+        std::fs::write(&path, format!(">long\n{bases}\n>short\nTc\n")).unwrap();
+        let mut cache = RefCache::open_preserving_case(&path, true).unwrap();
+        for pos in [0, WINDOW_BASES - 1, WINDOW_BASES, bases.len() - 1, 3] {
+            let chunk = cache.bases_from("long", pos).unwrap().unwrap();
+            assert_eq!(chunk, &bases.as_bytes()[pos..pos + chunk.len()]);
+            assert!(cache.seq.len() <= WINDOW_BASES);
+        }
+        assert_eq!(cache.bases_from("short", 1).unwrap().unwrap(), b"c");
+        assert!(cache.bases_from("short", 2).unwrap().is_none());
+        assert_eq!(
+            cache.bases_from("long", WINDOW_BASES - 1).unwrap().unwrap(),
+            b"T"
+        );
+        assert_eq!(cache.sequence("long").unwrap().unwrap(), bases.as_bytes());
     }
 }

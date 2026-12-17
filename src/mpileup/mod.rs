@@ -84,11 +84,11 @@ pub(crate) fn run_with_options(
         }
     }
 
-    // Indexed, one contig cached at a time — a whole-genome FASTA no longer
-    // has to fit in RAM to call a pileup.
+    // BAQ indexes the contig by absolute coordinate. Without BAQ, rendering
+    // only needs the current base and occasional runs of deleted bases.
     let mut refs = match &args.reference {
         Some(path) => {
-            let mut fasta = RefCache::open_preserving_case(path)?;
+            let mut fasta = RefCache::open_preserving_case(path, !args.baq)?;
             dictionary.validate_fasta(&mut fasta, "mpileup")?;
             Some(fasta)
         }
@@ -225,12 +225,8 @@ pub(crate) fn run_with_options(
             )?;
         }
         if windows.is_none_or(|ranges| overlaps(ranges, mpos, mpos)) {
-            // `None` when no reference is loaded: without one samtools never
-            // prints `.` — the actual base letters, lowercased on the reverse
-            // strand, are the match notation there. The full cached contig
-            // (one at a time) also feeds the `-N` deletion markup below.
-            let ref_seq = match &mut refs {
-                Some(cache) => cache.sequence(name)?,
+            let ref_base = match &mut refs {
+                Some(cache) => cache.bases_from(name, mpos - 1)?.map(|bases| bases[0]),
                 None => None,
             };
             row.clear();
@@ -238,15 +234,10 @@ pub(crate) fn run_with_options(
             row.push(b'\t');
             push_number(&mut row, mpos);
             row.push(b'\t');
-            row.push(
-                ref_seq
-                    .and_then(|s| s.get(mpos - 1))
-                    .copied()
-                    .unwrap_or(b'N'),
-            );
+            row.push(ref_base.unwrap_or(b'N'));
             for (col, head) in cols.iter().zip(&heads) {
                 if *head == Some(key) {
-                    write_sample(&mut row, ref_seq, mpos, col);
+                    write_sample(&mut row, ref_base, refs.as_mut(), name, mpos, col)?;
                 } else {
                     row.extend_from_slice(b"\t0\t*\t*");
                 }
@@ -338,15 +329,20 @@ fn next_col(
 /// Marker and indel bytes take no observation slots: the depth count is the
 /// column's observation count. The depth limit is applied when reads enter
 /// the sweep, before filtering observations by quality.
-fn write_sample(out: &mut Vec<u8>, ref_seq: Option<&[u8]>, pos: usize, col: &[PileupObs]) {
+fn write_sample(
+    out: &mut Vec<u8>,
+    ref_base: Option<u8>,
+    mut refs: Option<&mut RefCache>,
+    name: &str,
+    pos: usize,
+    col: &[PileupObs],
+) -> Result<()> {
     if col.is_empty() {
         // Reads cover the position but every observation failed `-Q` (or the
         // column is otherwise empty): samtools' `0 * *` sentinel row.
         out.extend_from_slice(b"\t0\t*\t*");
-        return;
+        return Ok(());
     }
-    // The reference base at this column decides `.`/`,`.
-    let ref_base = ref_seq.and_then(|s| s.get(pos.saturating_sub(1))).copied();
     out.push(b'\t');
     push_number(out, col.len());
     out.push(b'\t');
@@ -405,16 +401,23 @@ fn write_sample(out: &mut Vec<u8>, ref_seq: Option<&[u8]>, pos: usize, col: &[Pi
             // one per deleted base starting right after this column (samtools
             // 1.25 bam_plcmd.c: `ref[pos+i]`, `N` filler past the contig
             // end); without one it is all `N` — the man page's `-3NNN` case.
-            for k in 1..=len {
-                let c = ref_seq
-                    .and_then(|s| s.get((pos - 1) + k))
-                    .copied()
-                    .unwrap_or(b'N');
-                out.push(if o.reverse {
-                    c.to_ascii_lowercase()
-                } else {
-                    c.to_ascii_uppercase()
-                });
+            let begin = out.len();
+            let mut copied = 0;
+            if let Some(cache) = refs.as_deref_mut() {
+                while copied < len {
+                    let Some(bases) = cache.bases_from(name, pos + copied)? else {
+                        break;
+                    };
+                    let count = bases.len().min(len - copied);
+                    out.extend_from_slice(&bases[..count]);
+                    copied += count;
+                }
+            }
+            out.resize(begin + len, b'N');
+            if o.reverse {
+                out[begin..].make_ascii_lowercase();
+            } else {
+                out[begin..].make_ascii_uppercase();
             }
         }
         if o.is_end {
@@ -425,6 +428,7 @@ fn write_sample(out: &mut Vec<u8>, ref_seq: Option<&[u8]>, pos: usize, col: &[Pi
     // sentinel overflows a plain `+ 33`.
     out.push(b'\t');
     out.extend(col.iter().map(|o| o.qual.saturating_add(33).min(126)));
+    Ok(())
 }
 
 fn push_number(out: &mut Vec<u8>, mut value: usize) {
@@ -536,15 +540,13 @@ fn zero_fill(
         if start > end {
             break;
         }
-        let seq = match refs {
-            Some(cache) => cache.sequence(name)?,
-            None => None,
-        };
         for pos in start..=end {
-            let ref_base = seq
-                .and_then(|seq| seq.get(pos - 1))
-                .copied()
-                .unwrap_or(b'N');
+            let ref_base = match refs {
+                Some(cache) => cache
+                    .bases_from(name, pos - 1)?
+                    .map_or(b'N', |bases| bases[0]),
+                None => b'N',
+            };
             write!(out, "{name}\t{pos}\t{}", ref_base as char)?;
             for _ in 0..n {
                 write!(out, "\t0\t*\t*")?;

@@ -465,7 +465,7 @@ cargo audit --file Cargo.lock --deny unsound --deny yanked
 ### Publishing a version
 
 Update the package version in `Cargo.toml` and commit the matching
-`Cargo.lock`. Push a version tag such as `v0.6.1` or `0.6.1`, or publish a
+`Cargo.lock`. Push a version tag such as `v0.6.2` or `0.6.2`, or publish a
 GitHub Release with that tag. Either event starts [publication](.github/workflows/publish.yml).
 Prerelease tags must match the full crate version, including the suffix.
 Pushing a matching tag can publish the crate before a GitHub Release exists.

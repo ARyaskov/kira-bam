@@ -271,3 +271,25 @@ fn streamed_samples_keep_quality_and_indel_markup_separate() {
         .as_bytes()
     );
 }
+
+#[test]
+fn strand_symbols_cover_ambiguity_codes_and_explicit_matches() {
+    let dir = tempfile::tempdir().unwrap();
+    let sam = dir.path().join("symbols.sam");
+    let fasta = dir.path().join("letters.fa");
+    std::fs::write(&fasta, ">chr1\naCgTaCgTaCgTaCgTaCgT\n").unwrap();
+    std::fs::write(
+        &sam,
+        format!(
+            "{HEADER}f\t0\tchr1\t1\t60\t16M\t*\t0\t0\t=ACMGRSVTWYHKDBN\tIIIIIIIIIIIIIIII\nr\t16\tchr1\t1\t60\t16M\t*\t0\t0\t=ACMGRSVTWYHKDBN\tIIIIIIIIIIIIIIII\n"
+        ),
+    )
+    .unwrap();
+    for args in [vec!["-B"], vec!["-B", "-f", fasta.to_str().unwrap()]] {
+        let rows = String::from_utf8(pileup(&sam, &args)).unwrap();
+        assert!(rows.starts_with("chr1\t1\t"));
+        assert!(rows.contains("\t2\t^].^],\tII\n"));
+        assert!(rows.contains("\t2\tKk\tII\n"));
+        assert!(rows.ends_with("\t2\tN$n$\tII\n"));
+    }
+}

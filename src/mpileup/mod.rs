@@ -322,6 +322,21 @@ fn next_col(
     .transpose()
 }
 
+// Strand selects the second byte on reverse reads. Without a FASTA every
+// base uses this table, including the SAM '=' match code.
+const MATCH_SYMBOLS: [u8; 2] = *b".,";
+static BASE_SYMBOLS: [[u8; 2]; 256] = {
+    let mut table = [[0; 2]; 256];
+    let mut i = 0;
+    while i < table.len() {
+        let base = i as u8;
+        table[i] = [base.to_ascii_uppercase(), base.to_ascii_lowercase()];
+        i += 1;
+    }
+    table[b'=' as usize] = MATCH_SYMBOLS;
+    table
+};
+
 #[derive(Default)]
 struct SampleBuffer {
     bases: Vec<u8>,
@@ -364,20 +379,12 @@ impl SampleBuffer {
             }
             match o.kind {
                 ObsKind::Base => {
-                    // SEQ is reference-forward; only case changes with strand. A
-                    // SAM `=` base (BAM nibble 0) is a reference match by
-                    // definition: samtools renders it `.`/`,` with or without
-                    // `-f`.
-                    let c = if o.base == b'='
-                        || ref_base.is_some_and(|rb| o.base.eq_ignore_ascii_case(&rb))
-                    {
-                        if o.reverse { b',' } else { b'.' }
-                    } else if o.reverse {
-                        o.base.to_ascii_lowercase()
+                    let symbols = if ref_base.is_some_and(|rb| o.base.eq_ignore_ascii_case(&rb)) {
+                        MATCH_SYMBOLS
                     } else {
-                        o.base.to_ascii_uppercase()
+                        BASE_SYMBOLS[usize::from(o.base)]
                     };
-                    out.push(c);
+                    out.push(symbols[usize::from(o.reverse)]);
                 }
                 // Deletions print `*` on both strands by default (samtools'
                 // `--reverse-del` `#` is not implemented).

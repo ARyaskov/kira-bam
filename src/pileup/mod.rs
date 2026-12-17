@@ -222,6 +222,8 @@ pub struct PileupIter {
     cur: RecordBuf,
     /// `cur` belongs to a later position or contig and must not be read over.
     held: bool,
+    /// A parked mate whose overlap has already been resolved.
+    held_mate: Option<ActiveRead>,
     eof: bool,
     /// Where the held record starts. Lets an empty window jump straight to the
     /// next event — the next contig, or the far side of a coverage gap —
@@ -250,6 +252,7 @@ impl PileupIter {
             free: Vec::new(),
             cur: RecordBuf::default(),
             held: false,
+            held_mate: None,
             eof: false,
             held_tid: 0,
             held_pos: 0,
@@ -337,6 +340,11 @@ impl PileupIter {
                 if !self.fetch_next()? {
                     break;
                 }
+                if let Some(ar) = self.held_mate.take() {
+                    self.earliest_end = self.earliest_end.min(ar.end);
+                    self.active.push(ar);
+                    continue;
+                }
                 let flags = u16::from(self.cur.flags());
                 // samtools mpileup's default exclusion: UNMAP is always
                 // dropped and `--ff` defaults to SECONDARY|QCFAIL|DUP, i.e.
@@ -377,13 +385,28 @@ impl PileupIter {
                     self.current_tid = Some(tid);
                     self.current_pos = start;
                 }
-                if self.current_tid != Some(tid) || start > self.current_pos {
-                    // A later contig, or further along this one. Park it: the
-                    // window still has to be drained where we are.
+                let later = start > self.current_pos;
+                let overlap_name = self.cur.name().filter(|_| {
+                    self.adjust_overlaps
+                        && flags & 0xa == 0x2
+                        && self
+                            .cur
+                            .mate_reference_sequence_id()
+                            .is_none_or(|id| id == tid)
+                });
+                // HTSlib resolves the first read ahead before emitting the
+                // intervening columns. A deletion takes its quality from the
+                // following base, which may already overlap that mate.
+                if self.current_tid != Some(tid)
+                    || (later
+                        && !overlap_name.is_some_and(|name| {
+                            self.pending_mates.contains_key(name.as_ref() as &[u8])
+                        }))
+                {
                     self.hold(tid, start);
                     break;
                 }
-                if !ahead && self.active.len() >= self.max_depth {
+                if !later && !ahead && self.active.len() >= self.max_depth {
                     if self.adjust_overlaps
                         && flags & 0x2 != 0
                         && let Some(name) = self.cur.name()
@@ -398,19 +421,17 @@ impl PileupIter {
                     Ok(()) => {
                         adjust(tid, &self.cur, &mut ar)?;
                         ar.overlap_name = None;
-                        if self.adjust_overlaps
-                            && flags & 0xa == 0x2
-                            && self
-                                .cur
-                                .mate_reference_sequence_id()
-                                .is_none_or(|id| id == tid)
-                            && let Some(name) = self.cur.name()
-                        {
+                        if let Some(name) = overlap_name {
                             let name: &[u8] = name.as_ref();
                             if let Some(index) = self.pending_mates.remove(name) {
                                 let mate = &mut self.active[index];
                                 adjust_overlap(mate, &mut ar, name);
                                 mate.overlap_name = None;
+                                if later {
+                                    self.held_mate = Some(ar);
+                                    self.hold(tid, start);
+                                    break;
+                                }
                             } else if self
                                 .cur
                                 .mate_alignment_start()

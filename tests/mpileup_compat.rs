@@ -153,3 +153,21 @@ fn buffered_output_keeps_depth_boundaries_and_partial_fasta_lines() {
     assert_eq!(&columns[11][1..4], ["20", "T", "99"]);
     assert_eq!(columns[11][4], ".$".repeat(99));
 }
+
+#[test]
+fn a_mate_read_ahead_changes_the_quality_of_preceding_deletions() {
+    let dir = tempfile::tempdir().unwrap();
+    let sam = dir.path().join("ahead.sam");
+    let first = "pair\t99\tchr1\t1\t60\t2M3D3M\t=\t6\t8\tAAAAA\tIIIII\n";
+    let mate = "pair\t147\tchr1\t6\t60\t3M\t=\t1\t-8\tAAA\tIII\n";
+    std::fs::write(&sam, format!("{HEADER}{first}{mate}")).unwrap();
+    let rows = String::from_utf8(pileup(&sam, &["-B", "-Q0"])).unwrap();
+    assert!(rows.contains("3\tN\t1\t*\tq\nchr1\t4\tN\t1\t*\tq\nchr1\t5\tN\t1\t*\tq\n"));
+    assert!(rows.contains("6\tN\t2\tA^]a\tq!\n"));
+
+    // A different record can delay the lookahead until partway through the deletion.
+    let middle = "other\t0\tchr1\t4\t60\t1M\t*\t0\t0\tT\tI\n";
+    std::fs::write(&sam, format!("{HEADER}{first}{middle}{mate}")).unwrap();
+    let rows = String::from_utf8(pileup(&sam, &["-B", "-Q0"])).unwrap();
+    assert!(rows.contains("3\tN\t1\t*\tI\nchr1\t4\tN\t2\t*^]T$\tqI\n"));
+}

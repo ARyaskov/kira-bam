@@ -327,7 +327,9 @@ pub struct RefCache {
     names: std::collections::HashMap<String, usize>,
     /// Index into `entries` of the contig currently in `seq`.
     cached: Option<usize>,
-    /// Uppercased bases of the cached contig, newlines stripped.
+    /// Preserve FASTA soft masking for mpileup's reference column.
+    preserve_case: bool,
+    /// Cached contig without line endings.
     seq: Vec<u8>,
 }
 
@@ -350,8 +352,15 @@ impl RefCache {
             entries,
             names,
             cached: None,
+            preserve_case: false,
             seq: Vec::new(),
         })
+    }
+
+    pub(crate) fn open_preserving_case(fasta: &std::path::Path) -> Result<Self> {
+        let mut cache = Self::open(fasta)?;
+        cache.preserve_case = true;
+        Ok(cache)
     }
 
     pub(crate) fn reference_length(&self, name: &str) -> Option<u64> {
@@ -400,10 +409,10 @@ impl RefCache {
             .seek(SeekFrom::Start(offset))
             .and_then(|_| self.file.read_exact(&mut self.seq))
             .with_context(|| format!("read {name} from the reference"))?;
-        self.seq.retain_mut(|b| {
-            b.make_ascii_uppercase();
-            !matches!(b, b'\n' | b'\r')
-        });
+        self.seq.retain(|b| !matches!(b, b'\n' | b'\r'));
+        if !self.preserve_case {
+            self.seq.make_ascii_uppercase();
+        }
         ensure!(
             self.seq.len() as u64 == length,
             "{name}: sequence length differs from .fai"

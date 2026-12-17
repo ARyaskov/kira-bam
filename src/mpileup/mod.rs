@@ -88,7 +88,7 @@ pub(crate) fn run_with_options(
     // has to fit in RAM to call a pileup.
     let mut refs = match &args.reference {
         Some(path) => {
-            let mut fasta = RefCache::open(path)?;
+            let mut fasta = RefCache::open_preserving_case(path)?;
             dictionary.validate_fasta(&mut fasta, "mpileup")?;
             Some(fasta)
         }

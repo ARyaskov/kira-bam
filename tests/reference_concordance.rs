@@ -125,7 +125,7 @@ fn combined_inputs_accept_case_insensitive_m5_and_warn_when_it_is_missing() {
     let first_row: Vec<_> = pileup.lines().next().unwrap().split('\t').collect();
     assert_eq!(
         (&first_row[..3], first_row[3], first_row[6]),
-        (&["chr1", "1", "A"][..], "1", "1")
+        (&["chr1", "1", "a"][..], "1", "1")
     );
 }
 
@@ -454,4 +454,38 @@ fn calmd_equals_changes_only_aligned_matches_in_sam_and_bam() {
         cli().args(["calmd", "--extended-baq"]).args([&sam, &fasta]),
         "--extended-baq",
     );
+}
+
+#[test]
+fn mpileup_preserves_masking_in_ref_but_uses_strand_case_for_deletions() {
+    let dir = tempfile::tempdir().unwrap();
+    let sam = dir.path().join("mask.sam");
+    let fasta = dir.path().join("mask.fa");
+    std::fs::write(&fasta, ">chr1\r\nac\r\ngT\r\n").unwrap();
+    std::fs::write(
+        &sam,
+        format!("@SQ\tSN:chr1\tLN:4\tM5:{ACGT}\nr\t0\tchr1\t2\t60\t1M1D1M\t*\t0\t0\tCT\tII\n"),
+    )
+    .unwrap();
+    for flags in [&["-B"][..], &["-Q0"][..]] {
+        let args = |cmd: &mut Command| {
+            checked(
+                cmd.arg("mpileup")
+                    .args(flags)
+                    .args(["-a", "-f"])
+                    .args([&fasta, &sam]),
+            )
+        };
+        let actual = args(&mut cli());
+        let text = std::str::from_utf8(&actual.stdout).unwrap();
+        assert!(
+            text.starts_with("chr1\t1\ta\t0\t*\t*\nchr1\t2\tc\t1\t^].-1G\t"),
+            "{text}"
+        );
+        assert!(text.contains("chr1\t3\tg\t1\t*\t"), "{text}");
+        assert!(text.contains("chr1\t4\tT\t1\t.$\t"), "{text}");
+        if let Some(st) = std::env::var_os("KIRA_BAM_SAMTOOLS") {
+            assert_eq!(actual.stdout, args(&mut Command::new(st)).stdout);
+        }
+    }
 }

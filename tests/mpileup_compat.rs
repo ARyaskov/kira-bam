@@ -171,3 +171,34 @@ fn a_mate_read_ahead_changes_the_quality_of_preceding_deletions() {
     let rows = String::from_utf8(pileup(&sam, &["-B", "-Q0"])).unwrap();
     assert!(rows.contains("3\tN\t1\t*\tI\nchr1\t4\tN\t2\t*^]T$\tqI\n"));
 }
+
+#[test]
+fn missing_sequence_in_an_overlap_keeps_the_other_mate_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let sam = dir.path().join("missing.sam");
+    for (first, second, qualities) in [("*\t*", "AAA\tIII", "!I"), ("AAAAA\tIIIII", "*\t*", "I!")] {
+        std::fs::write(
+            &sam,
+            format!(
+                "{HEADER}pair\t99\tchr1\t1\t60\t2M3D3M\t=\t6\t8\t{first}\npair\t147\tchr1\t6\t60\t3M\t=\t1\t-8\t{second}\n"
+            ),
+        )
+        .unwrap();
+        // Preserve the native SEQ=* fallback even when the oracle rejects this input.
+        let run = |flags: &[&str]| {
+            checked(cli().args(["mpileup", "-B", "-Q0"]).args(flags).arg(&sam)).stdout
+        };
+        let rows = run(&[]);
+        assert_eq!(rows, run(&["-x"]));
+        assert_eq!(
+            std::str::from_utf8(&rows)
+                .unwrap()
+                .lines()
+                .last()
+                .unwrap()
+                .split('\t')
+                .next_back(),
+            Some(qualities)
+        );
+    }
+}

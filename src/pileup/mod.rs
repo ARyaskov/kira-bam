@@ -594,6 +594,10 @@ fn overlap_penalty(q: u8) -> u8 {
 }
 
 fn adjust_overlap(left: &mut ActiveRead, right: &mut ActiveRead, name: &[u8]) {
+    // SEQ=* still has CIGAR runs for display, but no query bases to compare.
+    if left.seq.is_empty() || right.seq.is_empty() {
+        return;
+    }
     // Use the same deterministic name hash as htslib for equal-quality ties.
     let hash = name.iter().fold(0u32, |hash, &byte| {
         hash.wrapping_mul(31).wrapping_add(u32::from(byte))

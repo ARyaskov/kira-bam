@@ -409,7 +409,30 @@ impl RefCache {
             .seek(SeekFrom::Start(offset))
             .and_then(|_| self.file.read_exact(&mut self.seq))
             .with_context(|| format!("read {name} from the reference"))?;
-        self.seq.retain(|b| !matches!(b, b'\n' | b'\r'));
+        // Move whole FASTA lines instead of branching on every base. Check
+        // separators and the compacted sequence so a bad index cannot
+        // silently shift a reference coordinate.
+        if self.preserve_case && line_blen < length && matches!(line_len - line_blen, 1 | 2) {
+            let bases = usize::try_from(line_blen)?;
+            let stride = usize::try_from(line_len)?;
+            let mut dest = bases;
+            for src in (stride..self.seq.len()).step_by(stride) {
+                ensure!(
+                    matches!(&self.seq[src - (stride - bases)..src], b"\n" | b"\r\n"),
+                    "{name}: line endings differ from .fai"
+                );
+                let count = bases.min(self.seq.len() - src);
+                self.seq.copy_within(src..src + count, dest);
+                dest += count;
+            }
+            self.seq.truncate(dest);
+            ensure!(
+                !self.seq.contains(&b'\n') && !self.seq.contains(&b'\r'),
+                "{name}: line width differs from .fai"
+            );
+        } else {
+            self.seq.retain(|b| !matches!(b, b'\n' | b'\r'));
+        }
         if !self.preserve_case {
             self.seq.make_ascii_uppercase();
         }

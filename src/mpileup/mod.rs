@@ -186,6 +186,9 @@ pub(crate) fn run_with_options(
     // `ref_lens[cur_tid]`), the sweep reference, and the `-a` bookkeeping.
     let mut cur_tid: Option<usize> = None;
     let mut upto = 0;
+    // Assemble each line in a reusable buffer. In particular, avoid a
+    // virtual writer call per base and another one per quality byte.
+    let mut row = Vec::with_capacity(256);
 
     while let Some((mtid, mpos)) = heads.iter().filter_map(|h| h.as_ref()).min().copied() {
         if cur_tid != Some(mtid) {
@@ -230,24 +233,26 @@ pub(crate) fn run_with_options(
                 Some(cache) => cache.sequence(name)?,
                 None => None,
             };
-            write!(
-                out,
-                "{name}\t{mpos}\t{}",
+            row.clear();
+            row.extend_from_slice(name.as_bytes());
+            row.push(b'\t');
+            push_number(&mut row, mpos);
+            row.push(b'\t');
+            row.push(
                 ref_seq
-                    .and_then(|s| s.get(mpos.saturating_sub(1)))
-                    .map(|b| *b as char)
-                    .unwrap_or('N')
-            )?;
-            // Every input standing on this position contributes its own column;
-            // inputs elsewhere are zero triplets, never re-ordered or merged.
-            for (col, head) in cols.iter().zip(heads.iter()) {
+                    .and_then(|s| s.get(mpos - 1))
+                    .copied()
+                    .unwrap_or(b'N'),
+            );
+            for (col, head) in cols.iter().zip(&heads) {
                 if *head == Some(key) {
-                    write_sample(&mut out, ref_seq, mpos, col)?;
+                    write_sample(&mut row, ref_seq, mpos, col);
                 } else {
-                    write!(out, "\t0\t*\t*")?;
+                    row.extend_from_slice(b"\t0\t*\t*");
                 }
             }
-            writeln!(out)?;
+            row.push(b'\n');
+            out.write_all(&row)?;
         }
         upto = mpos;
 
@@ -333,28 +338,24 @@ fn next_col(
 /// Marker and indel bytes take no observation slots: the depth count is the
 /// column's observation count. The depth limit is applied when reads enter
 /// the sweep, before filtering observations by quality.
-fn write_sample(
-    out: &mut dyn Write,
-    ref_seq: Option<&[u8]>,
-    pos: usize,
-    col: &[PileupObs],
-) -> Result<()> {
+fn write_sample(out: &mut Vec<u8>, ref_seq: Option<&[u8]>, pos: usize, col: &[PileupObs]) {
     if col.is_empty() {
         // Reads cover the position but every observation failed `-Q` (or the
         // column is otherwise empty): samtools' `0 * *` sentinel row.
-        write!(out, "\t0\t*\t*")?;
-        return Ok(());
+        out.extend_from_slice(b"\t0\t*\t*");
+        return;
     }
     // The reference base at this column decides `.`/`,`.
     let ref_base = ref_seq.and_then(|s| s.get(pos.saturating_sub(1))).copied();
-    write!(out, "\t{}", col.len())?;
-    write!(out, "\t")?;
+    out.push(b'\t');
+    push_number(out, col.len());
+    out.push(b'\t');
     for o in col {
         // Read-start marker with the MAPQ byte, before the base character —
         // samtools caps the rendered MAPQ at 126 (MAPQ 93+).
         if o.is_start {
-            out.write_all(b"^")?;
-            out.write_all(&[o.mapq.saturating_add(33).min(126)])?;
+            out.push(b'^');
+            out.push(o.mapq.saturating_add(33).min(126));
         }
         match o.kind {
             ObsKind::Base => {
@@ -371,33 +372,35 @@ fn write_sample(
                 } else {
                     o.base.to_ascii_uppercase()
                 };
-                out.write_all(&[c])?;
+                out.push(c);
             }
             // Deletions print `*` on both strands by default (samtools'
             // `--reverse-del` `#` is not implemented).
             ObsKind::Deletion => {
-                out.write_all(b"*")?;
+                out.push(b'*');
             }
             // The skip character was chosen at decode time by strand.
             ObsKind::RefSkip => {
-                out.write_all(&[o.base])?;
+                out.push(o.base);
             }
         }
         // htslib renders a compound I+D on one entry as `+N<seq>-N<seq>`,
         // insertion first (bam_plp_insertion_mod: cigar 1M2I1D gives
         // `T+2AA-1C` style output).
         if let Some(seq) = &o.ins {
-            write!(out, "+{}", seq.len())?;
+            out.push(b'+');
+            push_number(out, seq.len());
             for &b in seq.iter() {
-                out.write_all(&[if o.reverse {
+                out.push(if o.reverse {
                     b.to_ascii_lowercase()
                 } else {
                     b.to_ascii_uppercase()
-                }])?;
+                });
             }
         }
         if let Some(len) = o.del_len {
-            write!(out, "-{len}")?;
+            out.push(b'-');
+            push_number(out, len);
             // With `-f` the deleted reference bases print from the reference,
             // one per deleted base starting right after this column (samtools
             // 1.25 bam_plcmd.c: `ref[pos+i]`, `N` filler past the contig
@@ -407,24 +410,35 @@ fn write_sample(
                     .and_then(|s| s.get((pos - 1) + k))
                     .copied()
                     .unwrap_or(b'N');
-                out.write_all(&[if o.reverse {
+                out.push(if o.reverse {
                     c.to_ascii_lowercase()
                 } else {
                     c.to_ascii_uppercase()
-                }])?;
+                });
             }
         }
         if o.is_end {
-            out.write_all(b"$")?;
+            out.push(b'$');
         }
     }
     // Quality column; saturating because the 0xFF "quality unavailable"
     // sentinel overflows a plain `+ 33`.
-    write!(out, "\t")?;
-    for o in col {
-        out.write_all(&[o.qual.saturating_add(33).min(126)])?;
+    out.push(b'\t');
+    out.extend(col.iter().map(|o| o.qual.saturating_add(33).min(126)));
+}
+
+fn push_number(out: &mut Vec<u8>, mut value: usize) {
+    let mut digits = [0; usize::MAX.ilog10() as usize + 1];
+    let mut first = digits.len();
+    loop {
+        first -= 1;
+        digits[first] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
     }
-    Ok(())
+    out.extend_from_slice(&digits[first..]);
 }
 
 type Span = (usize, usize);

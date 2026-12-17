@@ -125,3 +125,31 @@ fn overlapping_deletions_penalize_mate_bases_and_resynchronize() {
     let unadjusted = String::from_utf8(pileup(&sam, &["-Q0", "-x"])).unwrap();
     assert!(unadjusted.contains("4\tN\t2\tA*\tII\n"));
 }
+
+#[test]
+fn buffered_output_keeps_depth_boundaries_and_partial_fasta_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let sam = dir.path().join("depth.sam");
+    let fasta = dir.path().join("wrapped.fa");
+    std::fs::write(&fasta, ">chr1\nACGTACG\ntacgtac\nGTACGT").unwrap();
+    let read = "r\t0\tchr1\t9\t60\t12M\t*\t0\t0\tACGTACGTACGT\tIIIIIIIIIIII\n";
+    std::fs::write(
+        &sam,
+        format!(
+            "{HEADER}{}late\t0\tchr1\t10\t60\t1M\t*\t0\t0\tC\tI\n",
+            read.repeat(99)
+        ),
+    )
+    .unwrap();
+    let rows = String::from_utf8(pileup(&sam, &["-B", "-f", fasta.to_str().unwrap()])).unwrap();
+    let columns: Vec<_> = rows
+        .lines()
+        .map(|line| line.split('\t').collect::<Vec<_>>())
+        .collect();
+    assert_eq!(columns.len(), 12);
+    assert_eq!(&columns[0][1..4], ["9", "a", "99"]);
+    assert_eq!(&columns[1][1..4], ["10", "c", "100"]);
+    assert_eq!(&columns[2][1..4], ["11", "g", "99"]);
+    assert_eq!(&columns[11][1..4], ["20", "T", "99"]);
+    assert_eq!(columns[11][4], ".$".repeat(99));
+}

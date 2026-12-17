@@ -214,6 +214,8 @@ impl ActiveRead {
 pub struct PileupIter {
     reader: Box<dyn RecordSource>,
     active: Vec<ActiveRead>,
+    /// Earliest inclusive end. Do not rescan the window until a read expires.
+    earliest_end: usize,
     /// Decode buffers of reads that left the window.
     free: Vec<ActiveRead>,
     /// The record buffer, reused for every read.
@@ -244,6 +246,7 @@ impl PileupIter {
         Self {
             reader: Box::new(reader),
             active: Vec::new(),
+            earliest_end: usize::MAX,
             free: Vec::new(),
             cur: RecordBuf::default(),
             held: false,
@@ -326,6 +329,11 @@ impl PileupIter {
                 // drains the intervening columns. The parked read gets that
                 // same allowance, even when the window is already at capacity.
                 let ahead = self.held;
+                if ahead
+                    && (self.current_tid != Some(self.held_tid) || self.held_pos > self.current_pos)
+                {
+                    break;
+                }
                 if !self.fetch_next()? {
                     break;
                 }
@@ -414,13 +422,16 @@ impl PileupIter {
                                 ar.overlap_name = Some(name);
                             }
                         }
+                        self.earliest_end = self.earliest_end.min(ar.end);
                         self.active.push(ar);
                     }
                     Err(()) => self.free.push(ar),
                 }
             }
 
-            self.retire_finished();
+            if self.current_pos > self.earliest_end {
+                self.retire_finished();
+            }
 
             if self.active.is_empty() {
                 // Nothing covers this position and the window is drained, so no
@@ -474,8 +485,10 @@ impl PileupIter {
     fn retire_finished(&mut self) {
         let pos = self.current_pos;
         let mut keep = 0;
+        self.earliest_end = usize::MAX;
         for i in 0..self.active.len() {
             if self.active[i].end >= pos {
+                self.earliest_end = self.earliest_end.min(self.active[i].end);
                 if keep != i {
                     self.active.swap(keep, i);
                     if let Some(name) = &self.active[keep].overlap_name

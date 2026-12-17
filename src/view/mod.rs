@@ -1,3 +1,6 @@
+use std::io::Write;
+use std::path::Path;
+
 use anyhow::{Context, Result};
 use noodles_bam as bam;
 use noodles_core::Region;
@@ -5,8 +8,8 @@ use noodles_sam::alignment::RecordBuf;
 
 use crate::cli::ViewArgs;
 use crate::io::{
-    BamReader, BamWriter, PgInfo, RecordPolicy, RecordSummary, RecordWriter, WriteOptions,
-    append_pg,
+    BamReader, BamWriter, BufferedOutput, PgInfo, RecordPolicy, RecordSummary, RecordWriter,
+    WriteOptions, append_pg, default_index_path, ensure_distinct_output,
 };
 use crate::types::OutputFormat;
 
@@ -38,6 +41,24 @@ pub fn run_with_policy(mut args: ViewArgs, policy: RecordPolicy) -> Result<()> {
     } else {
         None
     };
+    if let Some(output) = args.output.as_deref().filter(|p| *p != Path::new("-")) {
+        if args.input != Path::new("-") {
+            ensure_distinct_output(&args.input, output)?;
+        }
+        if let Some(reference) = &args.reference {
+            ensure_distinct_output(reference, output)?;
+        }
+        if let Some(index) = &index {
+            ensure_distinct_output(index, output)?;
+        } else if !args.regions.is_empty() {
+            for csi in [false, true] {
+                let path = default_index_path(&args.input, csi);
+                if path.try_exists()? {
+                    ensure_distinct_output(&path, output)?;
+                }
+            }
+        }
+    }
     if args.regions.is_empty() {
         return run_streaming(args, fmt, opts, &mut records);
     }
@@ -158,8 +179,7 @@ fn run_regions(
         for spec in &args.regions {
             n += count_region(&mut idx_reader, &header, spec, &args, &exclude)?;
         }
-        println!("{n}");
-        return Ok(());
+        return write_count(&args, n);
     }
 
     let mut writer = BamWriter::create_with_options(
@@ -241,8 +261,13 @@ fn count_only_stream(
             }
         }
     }
-    println!("{n}");
-    Ok(())
+    write_count(args, n)
+}
+
+fn write_count(args: &ViewArgs, count: u64) -> Result<()> {
+    let mut output = BufferedOutput::create(args.output.as_deref())?;
+    writeln!(output, "{count}")?;
+    output.finish()
 }
 
 /// The flag and MAPQ half of [`pass_filters`]. Region exclusion is excluded: it

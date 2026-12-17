@@ -91,7 +91,7 @@ impl ReferenceMd5 {
         self.block[56..].copy_from_slice(&self.length.wrapping_mul(8).to_le_bytes());
         process_block(&mut self.state, &self.block);
         let mut out = [0u8; 16];
-        for (dest, word) in out.chunks_exact_mut(4).zip(self.state) {
+        for (dest, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(self.state) {
             dest.copy_from_slice(&word.to_le_bytes());
         }
         hex_lower(&out)

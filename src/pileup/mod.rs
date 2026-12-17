@@ -26,6 +26,8 @@
 //! SEQ is stored reference-forward in BAM, so no complementing is done: only
 //! case and punctuation change with strand, exactly like samtools.
 
+pub(crate) mod baq;
+
 use std::{collections::HashMap, hash::BuildHasherDefault, sync::Arc};
 
 use anyhow::Result;
@@ -306,6 +308,16 @@ impl PileupIter {
 
     /// Write the next column into `col` (cleared first), returning its position.
     pub fn next_column_into(&mut self, col: &mut Vec<PileupObs>) -> Result<Option<(usize, usize)>> {
+        self.next_column_with(col, |_, _, _| Ok(()))
+    }
+
+    /// Adjust each admitted read once, before resolving overlapping mates and
+    /// before any observations are filtered by base quality.
+    pub(crate) fn next_column_with(
+        &mut self,
+        col: &mut Vec<PileupObs>,
+        mut adjust: impl FnMut(usize, &RecordBuf, &mut ActiveRead) -> Result<()>,
+    ) -> Result<Option<(usize, usize)>> {
         loop {
             // Pull in records that start at or before current_pos for current_tid.
             // Exits either at EOF or having parked one record via `hold`.
@@ -376,6 +388,7 @@ impl PileupIter {
                 let mut ar = self.free.pop().unwrap_or_default();
                 match decode_active(&self.cur, &mut ar) {
                     Ok(()) => {
+                        adjust(tid, &self.cur, &mut ar)?;
                         ar.overlap_name = None;
                         if self.adjust_overlaps
                             && flags & 0xa == 0x2

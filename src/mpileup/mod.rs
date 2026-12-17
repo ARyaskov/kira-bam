@@ -9,8 +9,8 @@ use crate::faidx::RefCache;
 use crate::io::BufferedOutput;
 use crate::io::{BamReader, RecordSource, indexed::IndexedInput};
 use crate::merge::{build_tid_maps, is_sorted_compatible, merge_headers};
+use crate::pileup::baq::Baq;
 use crate::pileup::{ObsKind, PileupIter, PileupObs};
-use crate::reference::ReferenceDictionary;
 use crate::sort::SortKind;
 use noodles_sam::Header;
 
@@ -19,8 +19,32 @@ pub fn run(args: MpileupArgs) -> Result<()> {
 }
 
 pub fn run_with_orphans(args: MpileupArgs, count_orphans: bool) -> Result<()> {
-    if args.baq {
-        return run_with_baq(&args, count_orphans);
+    run_with_options(args, count_orphans, false)
+}
+
+pub(crate) fn run_with_options(
+    args: MpileupArgs,
+    count_orphans: bool,
+    redo_baq: bool,
+) -> Result<()> {
+    anyhow::ensure!(
+        !args.baq || args.reference.is_some(),
+        "BAQ requires a reference FASTA"
+    );
+    anyhow::ensure!(
+        args.inputs.iter().filter(|p| *p == Path::new("-")).count() <= 1,
+        "only one stdin input is supported"
+    );
+    if let Some(output) = args
+        .output
+        .as_deref()
+        .filter(|path| *path != Path::new("-"))
+    {
+        for source in args.reference.iter().chain(&args.inputs) {
+            if source != Path::new("-") {
+                crate::io::ensure_distinct_output(source, output)?;
+            }
+        }
     }
     let inputs = &args.inputs;
     let readers = inputs
@@ -92,11 +116,12 @@ pub fn run_with_orphans(args: MpileupArgs, count_orphans: bool) -> Result<()> {
 
     let all = args.all_positions;
     let n = readers.len();
+    let mut indexed_baq = args.baq && regions.is_some();
     let mut iters: Vec<PileupIter> = Vec::with_capacity(n);
     for (i, r) in readers.into_iter().enumerate() {
         let source: Box<dyn RecordSource> = match &regions {
             Some(regions) => {
-                let local: Vec<_> = tid_maps[i]
+                let mut local: Vec<_> = tid_maps[i]
                     .iter()
                     .map(|id| regions[id.unwrap()].clone())
                     .collect();
@@ -110,7 +135,20 @@ pub fn run_with_orphans(args: MpileupArgs, count_orphans: bool) -> Result<()> {
                 let reader: Box<dyn RecordSource> =
                     match IndexedInput::open_spans(&inputs[i], &spans)? {
                         Some(idx) => Box::new(idx),
-                        None => Box::new(r),
+                        None => {
+                            indexed_baq = false;
+                            // The unindexed BAQ path acts like a BED output
+                            // filter. With -a even reads outside the requested
+                            // intervals can establish a represented contig.
+                            if args.baq && all {
+                                for ranges in &mut local {
+                                    if !ranges.is_empty() {
+                                        *ranges = vec![(1, usize::MAX)];
+                                    }
+                                }
+                            }
+                            Box::new(r)
+                        }
                     };
                 Box::new(RegionalInput {
                     reader,
@@ -129,12 +167,18 @@ pub fn run_with_orphans(args: MpileupArgs, count_orphans: bool) -> Result<()> {
     let mut cols: Vec<Vec<PileupObs>> = vec![Vec::new(); n];
     // The position each input currently stands on, in union tid space.
     let mut heads: Vec<Option<(usize, usize)>> = Vec::with_capacity(n);
+    let mut adjustment = args.baq.then(|| Adjustment {
+        workspace: Baq::default(),
+        references: &ref_lens,
+        redo: redo_baq,
+    });
     for i in 0..n {
         heads.push(next_col(
             &mut iters[i],
             &tid_maps[i],
             &inputs[i],
             &mut cols[i],
+            adjustment.as_mut().zip(refs.as_mut()),
         )?);
     }
 
@@ -155,6 +199,7 @@ pub fn run_with_orphans(args: MpileupArgs, count_orphans: bool) -> Result<()> {
                     name,
                     (upto + 1, *len),
                     n,
+                    indexed_baq,
                 )?;
             }
             cur_tid = Some(mtid);
@@ -173,6 +218,7 @@ pub fn run_with_orphans(args: MpileupArgs, count_orphans: bool) -> Result<()> {
                 name,
                 (upto + 1, mpos.saturating_sub(1)),
                 n,
+                indexed_baq,
             )?;
         }
         if windows.is_none_or(|ranges| overlaps(ranges, mpos, mpos)) {
@@ -214,7 +260,7 @@ pub fn run_with_orphans(args: MpileupArgs, count_orphans: bool) -> Result<()> {
             .zip(tid_maps.iter().zip(inputs))
         {
             if *head == Some(key) {
-                *head = next_col(it, map, input, col)?;
+                *head = next_col(it, map, input, col, adjustment.as_mut().zip(refs.as_mut()))?;
             }
         }
     }
@@ -228,160 +274,16 @@ pub fn run_with_orphans(args: MpileupArgs, count_orphans: bool) -> Result<()> {
             name,
             (upto + 1, *len),
             n,
+            indexed_baq,
         )?;
     }
     out.finish()
 }
 
-fn run_with_baq(args: &MpileupArgs, count_orphans: bool) -> Result<()> {
-    use std::io::{copy, stdin};
-    use std::process::{Command, Stdio};
-
-    let reference = args
-        .reference
-        .as_ref()
-        .context("BAQ requires a reference FASTA")?;
-    if let Some(output) = args
-        .output
-        .as_deref()
-        .filter(|path| *path != Path::new("-"))
-    {
-        for source in std::iter::once(reference).chain(&args.inputs) {
-            if source != Path::new("-") {
-                crate::io::ensure_distinct_output(source, output)?;
-            }
-        }
-    }
-    // The reference preflight and samtools both need to open the alignment.
-    // Spool only stdin here, leaving normal file inputs as they are.
-    let mut staged_input = None;
-    let mut inputs = args.inputs.clone();
-    for input in &mut inputs {
-        if input != Path::new("-") {
-            continue;
-        }
-        anyhow::ensure!(staged_input.is_none(), "only one stdin input is supported");
-        let mut file = tempfile::NamedTempFile::new()?;
-        copy(&mut stdin().lock(), file.as_file_mut()).context("stage mpileup stdin for BAQ")?;
-        file.as_file_mut().flush()?;
-        *input = file.path().to_owned();
-        staged_input = Some(file);
-    }
-    let headers = inputs
-        .iter()
-        .map(|path| {
-            BamReader::open_with_reference(path, Some(reference))
-                .with_context(|| format!("open {}", path.display()))
-                .map(|reader| reader.header().clone())
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let first = headers.first().context("mpileup requires an input")?;
-    let dictionary = ReferenceDictionary::from_headers(&headers)?;
-    for header in &headers[1..] {
-        // The delegated samtools command combines samples by numeric TID.
-        anyhow::ensure!(
-            header
-                .reference_sequences()
-                .keys()
-                .eq(first.reference_sequences().keys()),
-            "mpileup --baq requires identical @SQ names in the same order across inputs"
-        );
-    }
-    dictionary.validate_fasta_path(reference, "mpileup")?;
-
-    let program = std::env::var_os("KIRA_BAM_SAMTOOLS").unwrap_or_else(|| "samtools".into());
-    let mut output = BufferedOutput::create(args.output.as_deref())?;
-    let mut run = |region: Option<&str>, bed: Option<&Path>| -> Result<()> {
-        let mut command = Command::new(&program);
-        command
-            .arg("mpileup")
-            .arg("-f")
-            .arg(reference)
-            .arg("-q")
-            .arg(args.min_mapq.to_string())
-            .arg("-Q")
-            .arg(args.min_baseq.to_string())
-            .arg("-d")
-            .arg(args.max_depth.to_string());
-        if args.all_positions {
-            command.arg("-a");
-        }
-        if args.disable_overlap_removal {
-            command.arg("-x");
-        }
-        if count_orphans {
-            command.arg("-A");
-        }
-
-        if let Some(region) = region {
-            command.arg("-r").arg(region);
-        }
-        if let Some(bed) = bed {
-            command.arg("-l").arg(bed);
-        }
-        let mut child = command
-            .arg("--")
-            .args(&inputs)
-            .stdout(Stdio::piped())
-            .spawn()
-            .context("start samtools for BAQ (set KIRA_BAM_SAMTOOLS or pass -B to disable BAQ)")?;
-        let mut stdout = child
-            .stdout
-            .take()
-            .context("samtools stdout is unavailable")?;
-        let copy = std::io::copy(&mut stdout, &mut output);
-        if copy.is_err() {
-            let _ = child.kill();
-        }
-        let status = child.wait().context("wait for samtools mpileup")?;
-        copy.context("copy samtools output")?;
-        anyhow::ensure!(status.success(), "samtools mpileup failed with {status}");
-        Ok(())
-    };
-    if args.regions.is_empty() {
-        run(None, None)?;
-    } else {
-        let refs: Vec<_> = first
-            .reference_sequences()
-            .iter()
-            .map(|(name, sq)| (name.to_string(), usize::from(sq.length())))
-            .collect();
-        let regions = parse_regions(&args.regions, &refs)?.context("missing mpileup regions")?;
-        if inputs.iter().all(|path| has_index_sidecar(path)) {
-            // mpileup accepts a single -r. Merge overlapping and adjacent
-            // requests first, then concatenate disjoint slices in @SQ order.
-            for ((name, _), spans) in refs.iter().zip(regions) {
-                for (start, end) in spans {
-                    run(Some(&format!("{name}:{start}-{end}")), None)?;
-                }
-            }
-        } else {
-            let mut bed = tempfile::NamedTempFile::new()?;
-            for ((name, _), spans) in refs.iter().zip(regions) {
-                for (start, end) in spans {
-                    writeln!(bed, "{name}\t{}\t{end}", start - 1)?;
-                }
-            }
-            bed.flush()?;
-            run(None, Some(bed.path()))?;
-        }
-    }
-    drop(staged_input);
-    output.finish()
-}
-
-fn has_index_sidecar(path: &Path) -> bool {
-    let candidates: &[&str] = match crate::io::detect_format(path) {
-        Ok(crate::io::InputFormat::Bam) => &["bai", "csi"],
-        Ok(crate::io::InputFormat::Cram) => &["crai"],
-        _ => return false,
-    };
-    candidates.iter().any(|&extension| {
-        let mut associated = path.as_os_str().to_owned();
-        associated.push(".");
-        associated.push(extension);
-        Path::new(&associated).is_file() || path.with_extension(extension).is_file()
-    })
+struct Adjustment<'a> {
+    workspace: Baq,
+    references: &'a [(String, usize)],
+    redo: bool,
 }
 
 /// The next column of one input, with its local tid translated into the union
@@ -391,18 +293,33 @@ fn next_col(
     map: &[Option<usize>],
     input: &Path,
     col: &mut Vec<PileupObs>,
+    mut adjustment: Option<(&mut Adjustment<'_>, &mut RefCache)>,
 ) -> Result<Option<(usize, usize)>> {
-    it.next_column_into(col)?
-        .map(|(tid, pos)| {
-            let utid = map.get(tid).copied().flatten().with_context(|| {
-                format!(
-                    "{}: reference id {tid} not in the union header",
-                    input.display()
-                )
-            });
-            utid.map(|u| (u, pos))
-        })
-        .transpose()
+    it.next_column_with(col, |tid, record, read| {
+        if let Some((baq, cache)) = &mut adjustment {
+            let id = map
+                .get(tid)
+                .copied()
+                .flatten()
+                .context("invalid BAQ reference ID")?;
+            let name = &baq.references[id].0;
+            let reference = cache.sequence(name)?.context("missing BAQ reference")?;
+            baq.workspace
+                .apply(record, read, reference, baq.redo)
+                .with_context(|| format!("BAQ at {name}:{}", read.ref_start))?;
+        }
+        Ok(())
+    })?
+    .map(|(tid, pos)| {
+        let utid = map.get(tid).copied().flatten().with_context(|| {
+            format!(
+                "{}: reference id {tid} not in the union header",
+                input.display()
+            )
+        });
+        utid.map(|u| (u, pos))
+    })
+    .transpose()
 }
 
 /// One sample's `depth bases quals` triplet with the samtools positional
@@ -586,6 +503,7 @@ fn zero_fill(
     name: &str,
     (from, to): Span,
     n: usize,
+    indexed_baq: bool,
 ) -> Result<()> {
     let whole = [(from, to)];
     let spans = regions.unwrap_or(&whole);
@@ -594,6 +512,11 @@ fn zero_fill(
         .iter()
         .take_while(|&&(start, _)| start <= to)
     {
+        // A separate indexed query with -a emits no rows for a span
+        // entirely inside a coverage gap.
+        if indexed_baq && start >= from && end <= to {
+            continue;
+        }
         let start = start.max(from);
         let end = end.min(to);
         if start > end {

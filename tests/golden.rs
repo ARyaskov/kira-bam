@@ -760,7 +760,7 @@ fn mpileup_multi_input_columns_match_samtools() {
     let kira = mpileup_column_projection(&strip_cr(&std::fs::read_to_string(&k_out).unwrap()))
         .unwrap_or_else(|e| panic!("kira mpileup output rejected by the normalizer: {e}"));
 
-    // -B drops BAQ (kira has none) and the filters are matched, so the only
+    // -B disables BAQ in both tools and the filters are matched, so the only
     // remaining representational difference is samtools' boundary/strand
     // markup, which the projection folds away per sample.
     let s_out = run_ok(

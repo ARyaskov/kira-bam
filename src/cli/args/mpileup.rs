@@ -7,7 +7,7 @@ pub struct MpileupCliArgs {
     #[command(flatten)]
     args: MpileupArgs,
 
-    /// Disable BAQ and run the native pileup even when a FASTA is supplied.
+    /// Disable BAQ even when a FASTA is supplied.
     #[arg(
         short = 'B',
         long = "no-BAQ",
@@ -15,6 +15,16 @@ pub struct MpileupCliArgs {
         conflicts_with = "baq"
     )]
     no_baq: bool,
+
+    /// Recalculate BAQ even when a BQ tag is present.
+    #[arg(
+        short = 'E',
+        long = "redo-BAQ",
+        visible_alias = "redo-baq",
+        requires = "reference",
+        conflicts_with = "no_baq"
+    )]
+    redo_baq: bool,
 
     /// Include reads flagged as paired without the proper-pair flag.
     #[arg(short = 'A', long = "count-orphans")]
@@ -25,7 +35,7 @@ impl MpileupCliArgs {
     pub fn run(self) -> anyhow::Result<()> {
         let mut args = self.args;
         args.baq = args.reference.is_some() && !self.no_baq;
-        crate::mpileup::run_with_orphans(args, self.count_orphans)
+        crate::mpileup::run_with_options(args, self.count_orphans, self.redo_baq)
     }
 }
 
@@ -43,7 +53,7 @@ pub struct MpileupArgs {
     #[arg(short = 'f', long = "fasta-ref")]
     pub reference: Option<PathBuf>,
 
-    /// Apply BAQ using samtools from PATH or KIRA_BAM_SAMTOOLS (default with -f).
+    /// Apply base alignment quality adjustment (default with -f).
     #[arg(long, requires = "reference")]
     pub baq: bool,
 

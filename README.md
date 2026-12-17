@@ -75,8 +75,8 @@ Reference-aware operations compare sequence names, lengths and available
 inconsistent lengths fail before output. A missing M5 produces a warning
 because matching names and lengths alone cannot establish identity. When
 combining inputs, `merge` and `cat` omit a checksum if a contributing
-header lacks it. BAQ-enabled `mpileup` also requires identical reference order
-and stages stdin in a temporary file to validate it before invoking samtools.
+header lacks it. `mpileup` maps each input by sequence name and requires
+compatible reference order. It reads stdin directly, including with BAQ.
 
 ### Read, filter, write
 
@@ -279,27 +279,31 @@ kira-bam ampliconstats [--primers|--intervals] [--metrics] [-m INT] [-d INT] [-q
 ### Pileup and consensus
 
 ```bash
-kira-bam mpileup   [-f ref.fa] [-B] [-A] [-x] [-r REGION]... [-q INT] [-Q INT] [-d INT] [-a] [-o OUT] in.bam ...
+kira-bam mpileup   [-f ref.fa] [-B | -E] [-A] [-x] [-r REGION]... [-q INT] [-Q INT] [-d INT] [-a] [-o OUT] in.bam ...
 kira-bam consensus [--mode majority|iupac|quality-weighted|reference-projected] [--indels]
                    [-q INT] [-Q INT] [-d INT] [--call-fraction F] [--line-width N]
                    [-T ref.fa] [-o OUT] in.sorted.bam
 kira-bam tview     -p chr:pos [-w INT] [-d INT] [--no-color] in.indexed.bam [ref.fa]
 ```
 
-- **`mpileup`** enables BAQ with `-f` by default, using the external
-  `samtools` executable on PATH or the one named by `KIRA_BAM_SAMTOOLS`.
-  Without that executable, use `-B` to explicitly disable BAQ. Without
-  `-f` or with `-B`, pileup runs natively. `-A` includes anomalous pairs,
-  `-x` disables mate-overlap adjustment. Both modes exclude UNMAP, SECONDARY,
+- **`mpileup`** computes extended base alignment quality (BAQ) in Rust by
+  default with `-f`. No external executable is required. Use `-B` to disable
+  BAQ or `-E` with `-f` to ignore precomputed `BQ` offsets and recalculate.
+  The default uses valid `BQ:Z` offsets and leaves already adjusted `ZQ:Z`
+  qualities alone. Reads with missing qualities or a reference skip do not
+  undergo realignment. The banded forward-backward algorithm adjusts base
+  qualities before mate-overlap handling and the `-Q` filter. Without `-f`,
+  BAQ is off. `-A` includes anomalous pairs and `-x` disables mate-overlap
+  adjustment. The default filters exclude UNMAP, SECONDARY,
   QCFAIL and DUP. Each input contributes its own depth, bases and qualities.
   `-d` controls per-input read admission (default 8000, 0 unlimited) before
   `-Q` (default 13). A first read at a later start can raise depth above
   this value. A fully filtered column gets the `0 * *` triplet.
   Repeat `-r` to query a union of regions. Native BAM queries merge BAI/CSI
   chunks and retain reads spanning the boundary. `-a` fills gaps on represented
-  references. Indexed BAQ uses one samtools query per merged span. Unindexed
-  BAQ uses a BED filter, so `-a` can produce zero rows for a region with no
-  overlapping reads when the contig has reads elsewhere.
+  references. With BAQ and indexed BAM inputs, `-a` omits requested spans
+  with no overlapping reads. For streamed BAQ input, `-a` can emit zero-depth
+  rows for such a span when the contig has reads elsewhere.
 - **`consensus`** emits wrapped FASTA in dictionary order. Use `-T` to
   resolve explicit `=` bases in SEQ. A call requires `-d` observations
   (default 1) and `--call-fraction` support (default 0.5). Reference skips

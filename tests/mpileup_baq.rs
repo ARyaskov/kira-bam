@@ -198,3 +198,25 @@ fn long_read_replays_checkpoints_across_a_wide_deletion() {
     assert_eq!(output.lines().count(), sequence.len());
     assert_ne!(output, run(path, &["-Q0", "-B"]));
 }
+
+#[test]
+fn reused_rows_keep_band_boundaries_clear_after_a_wide_deletion() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    fixture(
+        path,
+        "acgtTCGAACGATCGACGTNCGTATGCTACGATCAGTACGTACGT",
+        concat!(
+            "wide\t0\tchr1\t1\t60\t8M12D10M\t*\t0\t0\tACGTTCGACGTATGCTAC\tIIIIIIIIIIIIIIIIII\n",
+            "middle\t0\tchr1\t16\t60\t16M\t*\t0\t0\tACGTNCGTATGCTACG\tIIIIIIIIIIIIIIII\n",
+            "end\t0\tchr1\t35\t60\t11M\t*\t0\t0\tAGTACGTACGT\tIIIIIIIIIII\n",
+        ),
+    );
+    let output = run(path, &["-Q0"]);
+    let q = qualities(&output);
+    assert_eq!(&q[15..23], ["$E", "$I", "$I", "$I", "$I", "$I", "'I", "HI"]);
+    assert_eq!(
+        &q[31..],
+        ["E", "I", "I", "I", "I", "I", "I", "I", "I", "I", "E"]
+    );
+}

@@ -30,6 +30,7 @@ pub(crate) struct Baq {
     forward: Vec<Cell>,
     checkpoints: Vec<Cell>,
     backward: Vec<Cell>,
+    scales: Vec<f64>,
     placements: Vec<Placement>,
 }
 
@@ -134,6 +135,7 @@ impl Baq {
         let block = if n <= 1024 { n } else { n.isqrt() };
         let count = n.div_ceil(block);
         resize(&mut self.placements, n, 1)?;
+        resize(&mut self.scales, n, 1)?;
         resize(&mut self.forward, block + 1, width)?;
         resize(&mut self.checkpoints, count - 1, width)?;
         resize(&mut self.backward, 2, width)?;
@@ -148,7 +150,12 @@ impl Baq {
                 saved.copy_from_slice(&self.forward[block * width..]);
                 self.forward[..width].copy_from_slice(saved);
             }
-            model.forward(first, block.min(n - first), &mut self.forward)?;
+            model.forward(
+                first,
+                block.min(n - first),
+                &mut self.forward,
+                &mut self.scales,
+            )?;
         }
         for b in (0..count).rev() {
             let first = b * block;
@@ -158,11 +165,11 @@ impl Baq {
                     self.forward[..width]
                         .copy_from_slice(&self.checkpoints[(b - 1) * width..b * width]);
                 }
-                model.forward(first, size, &mut self.forward)?;
+                model.forward(first, size, &mut self.forward, &mut self.scales)?;
             }
             for j in (0..size).rev() {
                 let i = first + j;
-                model.backward(i, below, current)?;
+                model.backward(i, below, current, &self.scales);
                 let row = &self.forward[(j + 1) * width..(j + 2) * width];
                 self.placements[i] = model.posterior(i, row, current)?;
                 std::mem::swap(&mut below, &mut current);
@@ -193,7 +200,9 @@ struct Model<'a> {
     stay: f64,
     close: f64,
     extend: f64,
-    continue_read: f64,
+    close_insert: f64,
+    extend_insert: f64,
+    initial_gap: f64,
 }
 
 impl<'a> Model<'a> {
@@ -215,7 +224,9 @@ impl<'a> Model<'a> {
             stay: f64::from(1.0 - d - d) * continue_read,
             close: f64::from(1.0 - e),
             extend: f64::from(e),
-            continue_read,
+            close_insert: f64::from(1.0 - e) * continue_read,
+            extend_insert: 0.25 * f64::from(e) * continue_read,
+            initial_gap: f64::from(d),
         }
     }
 
@@ -223,97 +234,131 @@ impl<'a> Model<'a> {
         i.saturating_sub(self.band)..self.reference.len().min(i + self.band + 1)
     }
 
-    fn forward(&self, first: usize, size: usize, rows: &mut [Cell]) -> Result<()> {
+    // Store the reciprocal row mass and fold it into the next row's
+    // transitions. This avoids a second read/write pass over every cell.
+    fn forward(
+        &self,
+        first: usize,
+        size: usize,
+        rows: &mut [Cell],
+        scales: &mut [f64],
+    ) -> Result<()> {
         for j in 0..size {
             let i = first + j;
             let (previous, rest) = rows[j * self.width..].split_at_mut(self.width);
-            let row = &mut rest[..self.width];
-            row.fill(Cell::default());
-            let emission = Emission::new(self.query[i], self.qualities[i]);
-            let shift = usize::from(i > self.band);
-            for (offset, k) in self.range(i).enumerate() {
-                let p = offset + 1;
-                let emit = emission.at(self.reference[k]);
-                row[p] = if i == 0 {
-                    // Uniform glocal start over reference positions.
-                    let gap = self.open / self.continue_read;
-                    Cell {
-                        aligned: emit * (1.0 - gap),
-                        inserted: 0.25 * gap,
+            let reference = &self.reference[self.range(i)];
+            let row = &mut rest[..reference.len() + 2];
+            // Only the two neighbors immediately outside the band are read.
+            row[0] = Cell::default();
+            row[reference.len() + 1] = Cell::default();
+            let cells = &mut row[1..=reference.len()];
+            let emission = Emission::lookup(self.query[i], self.qualities[i]);
+            let mut mass = 0.0;
+            if i == 0 {
+                for (cell, &base) in cells.iter_mut().zip(reference) {
+                    *cell = Cell {
+                        aligned: emission.at(base) * (1.0 - self.initial_gap),
+                        inserted: 0.25 * self.initial_gap,
                         deleted: 0.0,
-                    }
-                } else {
-                    let diag = previous[p + shift - 1];
-                    let up = previous[p + shift];
-                    let left = row[p - 1];
-                    Cell {
-                        aligned: emit
-                            * (self.stay * diag.aligned
-                                + self.close * self.continue_read * diag.inserted
-                                + self.close * diag.deleted),
-                        inserted: 0.25
-                            * (self.open * up.aligned
-                                + self.extend * self.continue_read * up.inserted),
-                        deleted: self.open * left.aligned + self.extend * left.deleted,
-                    }
-                };
+                    };
+                    mass += cell.aligned + cell.inserted;
+                }
+            } else {
+                let scale = scales[i - 1];
+                let from_match = scale * self.stay;
+                let from_insert = scale * self.close_insert;
+                let from_delete = scale * self.close;
+                let new_insert = scale * 0.25 * self.open;
+                let extend_insert = scale * self.extend_insert;
+                let shift = usize::from(i > self.band);
+                let neighbors = previous[shift..].windows(2);
+                let mut deleted = 0.0;
+                for ((cell, &base), pair) in cells.iter_mut().zip(reference).zip(neighbors) {
+                    let diag = pair[0];
+                    let up = pair[1];
+                    let aligned = emission.at(base)
+                        * (from_match * diag.aligned
+                            + from_insert * diag.inserted
+                            + from_delete * diag.deleted);
+                    let inserted = new_insert * up.aligned + extend_insert * up.inserted;
+                    *cell = Cell {
+                        aligned,
+                        inserted,
+                        deleted,
+                    };
+                    mass += aligned + inserted + deleted;
+                    deleted = self.open * aligned + self.extend * deleted;
+                }
             }
-            normalize(row)?;
+            ensure!(
+                mass > 0.0 && mass.is_finite(),
+                "invalid BAQ row probability"
+            );
+            scales[i] = mass.recip();
         }
         Ok(())
     }
 
-    fn backward(&self, i: usize, below: &[Cell], row: &mut [Cell]) -> Result<()> {
-        row.fill(Cell::default());
+    #[inline(never)]
+    fn backward(&self, i: usize, below: &[Cell], row: &mut [Cell], scales: &[f64]) {
         let range = self.range(i);
+        let n = range.len();
+        row[0] = Cell::default();
+        row[n + 1] = Cell::default();
+        let cells = &mut row[1..=n];
         if i + 1 == self.query.len() {
-            row[1..=range.len()].fill(Cell {
+            cells.fill(Cell {
                 aligned: 1.0,
                 inserted: 1.0,
                 deleted: 0.0,
             });
-            return Ok(());
+            return;
         }
-        let emission = Emission::new(self.query[i + 1], self.qualities[i + 1]);
-        let shift = usize::from(i >= self.band);
-        for (offset, k) in range.enumerate().rev() {
-            let p = offset + 1;
-            let aligned = self.reference.get(k + 1).map_or(0.0, |&base| {
-                emission.at(base) * below[p + 1 - shift].aligned
-            });
-            let inserted = 0.25 * below[p - shift].inserted;
-            let deleted = row[p + 1].deleted;
-            row[p] = Cell {
-                aligned: self.stay * aligned + self.open * (inserted + deleted),
-                inserted: self.continue_read * (self.close * aligned + self.extend * inserted),
-                // There are no deletion states in the initial query row.
-                deleted: if i == 0 {
-                    0.0
-                } else {
-                    self.close * aligned + self.extend * deleted
-                },
+        let emission = Emission::lookup(self.query[i + 1], self.qualities[i + 1]);
+        // Use the same scale as the corresponding forward transition.
+        // Deletions stay in this row and are carried in a register.
+        let scale = scales[i + 1];
+        let shift = usize::from(i < self.band);
+        let neighbors = below[shift..shift + n + 1].windows(2);
+        let mut deleted = 0.0;
+        let mut emit = self
+            .reference
+            .get(range.end)
+            .map_or(0.0, |&b| emission.at(b));
+        for ((cell, &base), pair) in cells
+            .iter_mut()
+            .zip(&self.reference[range])
+            .zip(neighbors)
+            .rev()
+        {
+            let aligned = emit * pair[1].aligned * scale;
+            let inserted = pair[0].inserted * scale;
+            cell.aligned = self.stay * aligned + self.open * (0.25 * inserted + deleted);
+            cell.inserted = self.close_insert * aligned + self.extend_insert * inserted;
+            // No deletion states are reachable on the first query row.
+            deleted = if i == 0 {
+                0.0
+            } else {
+                self.close * aligned + self.extend * deleted
             };
+            emit = emission.at(base);
         }
-        normalize(row)
     }
 
     fn posterior(&self, i: usize, forward: &[Cell], backward: &[Cell]) -> Result<Placement> {
         let mut best = 0.0;
         let mut total = 0.0;
         let mut position = None;
-        for (offset, k) in self.range(i).enumerate() {
-            let f = forward[offset + 1];
-            let b = backward[offset + 1];
+        let range = self.range(i);
+        let cells = forward[1..].iter().zip(&backward[1..]);
+        for (k, (f, b)) in range.zip(cells) {
             let aligned = f.aligned * b.aligned;
             let inserted = f.inserted * b.inserted;
             total += aligned + inserted;
-            if aligned > best {
-                best = aligned;
-                position = Some(k);
-            }
-            if inserted > best {
-                best = inserted;
-                position = None;
+            let candidate = aligned.max(inserted);
+            if candidate > best {
+                best = candidate;
+                position = (aligned >= inserted).then_some(k);
             }
         }
         ensure!(total > 0.0, "undefined BAQ posterior at query offset {i}");
@@ -326,53 +371,51 @@ impl<'a> Model<'a> {
     }
 }
 
-// Independent rescaling of either row cancels in the posterior ratio.
-fn normalize(row: &mut [Cell]) -> Result<()> {
-    let sum: f64 = row.iter().map(|c| c.aligned + c.inserted + c.deleted).sum();
-    ensure!(sum > 0.0 && sum.is_finite(), "invalid BAQ row probability");
-    let scale = sum.recip();
-    for c in row {
-        c.aligned *= scale;
-        c.inserted *= scale;
-        c.deleted *= scale;
+// Four canonical bases, plus an ambiguous class that emits with unit
+// probability. Decode both cases without branching in the band loops.
+const CODES: [usize; 256] = {
+    let mut codes = [4; 256];
+    let mut i = 0;
+    while i < codes.len() {
+        codes[i] = match (i as u8).to_ascii_uppercase() {
+            b'A' | b'0' => 0,
+            b'C' | b'1' => 1,
+            b'G' | b'2' => 2,
+            b'T' | b'U' | b'3' => 3,
+            _ => 4,
+        };
+        i += 1;
     }
-    Ok(())
-}
+    codes
+};
 
-struct Emission {
-    base: u8,
-    error: f64,
-}
+struct Emission([f64; 5]);
 
 impl Emission {
-    fn new(base: u8, quality: u8) -> Self {
-        static ERRORS: std::sync::LazyLock<[f64; 256]> = std::sync::LazyLock::new(|| {
-            std::array::from_fn(|q| f64::from(10_f64.powf(-(q as f64) / 10.0) as f32))
-        });
-        Self {
-            base: canonical(base),
-            error: ERRORS[quality as usize],
-        }
+    // The model rounds error probabilities to f32 before using them
+    // in the f64 recurrence. Build the table once for both passes.
+    fn lookup(base: u8, quality: u8) -> &'static Self {
+        static WEIGHTS: std::sync::LazyLock<[[Emission; 5]; 256]> =
+            std::sync::LazyLock::new(|| {
+                std::array::from_fn(|q| {
+                    let error = f64::from(10_f64.powf(-(q as f64) / 10.0) as f32);
+                    std::array::from_fn(|query| {
+                        Emission(std::array::from_fn(|reference| {
+                            if query == 4 || reference == 4 {
+                                1.0
+                            } else if query == reference {
+                                1.0 - error
+                            } else {
+                                error * 0.33333333333
+                            }
+                        }))
+                    })
+                })
+            });
+        &WEIGHTS[quality as usize][CODES[base as usize]]
     }
 
     fn at(&self, reference: u8) -> f64 {
-        let base = canonical(reference);
-        if base == 0 || self.base == 0 {
-            1.0
-        } else if base == self.base {
-            1.0 - self.error
-        } else {
-            self.error * 0.33333333333
-        }
-    }
-}
-
-fn canonical(base: u8) -> u8 {
-    match base.to_ascii_uppercase() {
-        b'A' | b'0' => b'A',
-        b'C' | b'1' => b'C',
-        b'G' | b'2' => b'G',
-        b'T' | b'U' | b'3' => b'T',
-        _ => 0,
+        self.0[CODES[reference as usize]]
     }
 }

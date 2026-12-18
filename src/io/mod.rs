@@ -1105,6 +1105,23 @@ impl BamWriter {
             WriterImpl::Cram(w) => {
                 let sequence_len = record.sequence().as_ref().len();
                 let qualities_len = record.quality_scores().as_ref().len();
+                // BED-derived BAM records can have a CIGAR but no SEQ.
+                // The CRAM encoder slices the read when building features.
+                if sequence_len == 0
+                    && record.reference_sequence_id().is_some()
+                    && record.alignment_start().is_some()
+                    && record
+                        .cigar()
+                        .as_ref()
+                        .iter()
+                        .any(|op| op.kind().consumes_read() && !op.is_empty())
+                {
+                    let error = io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "CRAM output requires SEQ when the CIGAR consumes read bases",
+                    );
+                    return Err(RecordEncodeError::new(record, error).into());
+                }
                 if qualities_len == 0 && sequence_len != 0 {
                     // The CRAM encoder sets the quality-array flag even for
                     // missing QUAL. Write the full sentinel array so its

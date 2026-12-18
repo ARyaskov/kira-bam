@@ -151,3 +151,37 @@ fn cram_roundtrip_preserves_pairs_flags_auxiliary_types_and_sequences() {
         assert_eq!(alignments(&native), alignments(&oracle));
     }
 }
+
+#[test]
+fn missing_sequence_in_interval_bam_is_a_record_error_for_cram() {
+    let dir = tempfile::tempdir().unwrap();
+    let fasta = dir.path().join("ref.fa");
+    let input = dir.path().join("interval.sam");
+    let bam = dir.path().join("interval.bam");
+    let cram = dir.path().join("interval.cram");
+    std::fs::write(&fasta, ">chr1\nACGTACGT\n").unwrap();
+    std::fs::write(
+        &input,
+        "@SQ\tSN:chr1\tLN:8\nlocus\t0\tchr1\t1\t42\t5M\t*\t0\t0\t*\t*\n",
+    )
+    .unwrap();
+    checked(Command::new(kira()).arg("faidx").arg(&fasta));
+    checked(
+        Command::new(kira())
+            .args(["view", "-b", "-o"])
+            .arg(&bam)
+            .arg(&input),
+    );
+    let result = Command::new(kira())
+        .args(["view", "-C", "-T"])
+        .arg(&fasta)
+        .arg("-o")
+        .arg(cram)
+        .arg(bam)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success());
+    assert!(stderr.contains("CRAM output requires SEQ"), "{stderr}");
+    assert!(!stderr.contains("library assertion"), "{stderr}");
+}

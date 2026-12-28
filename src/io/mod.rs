@@ -468,13 +468,8 @@ impl CramSource {
     fn open(reader: StreamReader, reference: Option<&Path>) -> Result<(ReaderImpl, Header)> {
         let mut reader = cram::io::Reader::new(reader);
         let header = reader.read_header().context("read CRAM header")?;
-        // Validation may rebuild a stale FASTA index. Open the slice repository
-        // only afterwards so it uses exactly the offsets we just checked.
-        if let Some(path) = reference {
-            crate::reference::validate_fasta_path(&header, path, "CRAM input")?;
-        }
         let repository = reference
-            .map(build_fasta_repo)
+            .map(|path| build_reference_repo(path, &header, "CRAM input"))
             .transpose()?
             .unwrap_or_default();
         let source = Self {
@@ -889,7 +884,79 @@ impl BamReader {
     }
 }
 
-fn build_fasta_repo(path: &Path) -> Result<fasta::repository::Repository> {
+#[cfg(feature = "kref")]
+struct KrefRepository {
+    db: kira_reference::ReferenceDb,
+    lengths: std::collections::BTreeMap<String, u64>,
+}
+
+#[cfg(feature = "kref")]
+impl KrefRepository {
+    fn open(path: &Path) -> Result<Self> {
+        let db = kira_reference::ReferenceDb::open_subset(
+            path,
+            1 << 30,
+            kira_reference::ReferenceScope::Sequence,
+        )
+        .with_context(|| format!("open KREF reference {}", path.display()))?;
+        let mut lengths = std::collections::BTreeMap::new();
+        for row in db.contigs() {
+            let (name, length) = row?;
+            if let Some(length) = length {
+                lengths.insert(name.to_owned(), length);
+            }
+        }
+        anyhow::ensure!(!lengths.is_empty(), "KREF has no reference sequences");
+        Ok(Self { db, lengths })
+    }
+}
+
+#[cfg(feature = "kref")]
+impl fasta::repository::Adapter for KrefRepository {
+    fn get(&self, name: &[u8]) -> std::io::Result<Option<fasta::repository::Sequence>> {
+        self.get_interval(name, (..).into())
+    }
+
+    fn get_interval(
+        &self,
+        name: &[u8],
+        interval: noodles_core::region::Interval,
+    ) -> std::io::Result<Option<fasta::repository::Sequence>> {
+        let Ok(name) = std::str::from_utf8(name) else {
+            return Ok(None);
+        };
+        let Some(&length) = self.lengths.get(name) else {
+            return Ok(None);
+        };
+        let start = interval.start().map_or(0, |p| usize::from(p) as u64 - 1);
+        let end = interval.end().map_or(length, |p| usize::from(p) as u64);
+        let span = kira_reference::Interval::new(start, end)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+        let mut bases = Vec::new();
+        self.db
+            .copy_sequence(name, span, &mut bases)
+            .map_err(std::io::Error::other)?;
+        Ok(Some(fasta::repository::Sequence::from(bases)))
+    }
+}
+
+fn build_reference_repo(
+    path: &Path,
+    header: &Header,
+    command: &str,
+) -> Result<fasta::repository::Repository> {
+    #[cfg(feature = "kref")]
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("kref"))
+    {
+        let adapter = KrefRepository::open(path)?;
+        crate::reference::ReferenceDictionary::from_headers([header])?
+            .validate_kref(&adapter.db, command)?;
+        return Ok(fasta::repository::Repository::new(adapter));
+    }
+    // Validation can rebuild stale FASTA offsets.
+    crate::reference::validate_fasta_path(header, path, command)?;
     let adapter = fasta::repository::adapters::IndexedReader::new(
         fasta::io::indexed_reader::Builder::default()
             .build_from_path(path)
@@ -1054,12 +1121,7 @@ impl BamWriter {
             OutputFormat::Cram => {
                 let mut builder = cram::io::writer::Builder::default();
                 if let Some(refpath) = reference {
-                    crate::reference::validate_fasta_path(
-                        &header,
-                        refpath.as_ref(),
-                        "CRAM output",
-                    )?;
-                    let repo = build_fasta_repo(refpath.as_ref())?;
+                    let repo = build_reference_repo(refpath.as_ref(), &header, "CRAM output")?;
                     builder = builder.set_reference_sequence_repository(repo);
                 }
                 let writer = builder.build_from_writer(buf);

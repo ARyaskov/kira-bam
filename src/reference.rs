@@ -117,6 +117,34 @@ impl ReferenceDictionary {
         Ok(())
     }
 
+    #[cfg(feature = "kref")]
+    pub(crate) fn validate_kref(
+        &self,
+        db: &kira_reference::ReferenceDb,
+        command: &str,
+    ) -> Result<()> {
+        let lengths = db.contigs().collect::<Result<BTreeMap<_, _>, _>>()?;
+        let mut bases = Vec::new();
+        for (name, expected) in &self.entries {
+            let text = std::str::from_utf8(name)?;
+            expected.check_length(name.as_bstr(), lengths.get(text).copied().flatten())?;
+            if expected.checksum.is_some() {
+                let mut digest = ReferenceMd5::new();
+                let mut start = 0;
+                while start < expected.length {
+                    let end = expected.length.min(start + 64 * 1024);
+                    bases.clear();
+                    db.copy_sequence(text, kira_reference::Interval::new(start, end)?, &mut bases)?;
+                    digest.update(&bases);
+                    start = end;
+                }
+                expected.check_checksum(name.as_bstr(), &digest.finish())?;
+            }
+        }
+        self.warn_unverified(command);
+        Ok(())
+    }
+
     pub(crate) fn validate_fasta_path(&self, path: &Path, command: &str) -> Result<()> {
         if !matches!(
             path.extension().and_then(|ext| ext.to_str()),

@@ -489,3 +489,54 @@ fn mpileup_preserves_masking_in_ref_but_uses_strand_case_for_deletions() {
         }
     }
 }
+
+#[cfg(feature = "kref")]
+#[test]
+fn cram_uses_kref_as_direct_reference_for_encoding_and_decoding() {
+    use kira_reference::{BuildOptions, ReferenceBuilder};
+
+    let dir = tempfile::tempdir().unwrap();
+    let input = build_bam(dir.path(), "input", Some(ACGT));
+    let good = dir.path().join("good.kref");
+    let wrong = dir.path().join("wrong.kref");
+    let fasta = dir.path().join("good.fa");
+    let cram = dir.path().join("output.cram");
+    for (path, data) in [
+        (&good, &b">chr1\nACGT\n"[..]),
+        (&wrong, &b">chr1\nTGCA\n"[..]),
+    ] {
+        let mut builder = ReferenceBuilder::new(BuildOptions::default()).unwrap();
+        builder.add_fasta(data).unwrap();
+        builder.finish(path).unwrap();
+    }
+    std::fs::write(&fasta, b">chr1\nACGT\n").unwrap();
+    rejected(
+        cli()
+            .args(["view", "-C", "-T"])
+            .arg(&wrong)
+            .arg("-o")
+            .arg(&cram)
+            .arg(&input),
+        "differs from FASTA checksum",
+    );
+    checked(
+        cli()
+            .args(["view", "-C", "-T"])
+            .arg(&good)
+            .arg("-o")
+            .arg(&cram)
+            .arg(&input),
+    );
+    let kref_output = checked(cli().args(["view", "-T"]).arg(&good).arg(&cram));
+    let fasta_output = checked(cli().args(["view", "-T"]).arg(&fasta).arg(&cram));
+    assert_eq!(kref_output.stdout, fasta_output.stdout);
+    assert!(
+        String::from_utf8(kref_output.stdout)
+            .unwrap()
+            .contains("ACGT")
+    );
+    rejected(
+        cli().args(["view", "-T"]).arg(&wrong).arg(&cram),
+        "differs from FASTA checksum",
+    );
+}

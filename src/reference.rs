@@ -123,25 +123,78 @@ impl ReferenceDictionary {
         db: &kira_reference::ReferenceDb,
         command: &str,
     ) -> Result<()> {
-        let lengths = db.contigs().collect::<Result<BTreeMap<_, _>, _>>()?;
-        let mut bases = Vec::new();
-        for (name, expected) in &self.entries {
-            let text = std::str::from_utf8(name)?;
-            expected.check_length(name.as_bstr(), lengths.get(text).copied().flatten())?;
-            if expected.checksum.is_some() {
+        let full = match std::env::var("KIRA_BAM_KREF_VERIFY") {
+            Err(std::env::VarError::NotPresent) => false,
+            Ok(value) if value == "manifest" => false,
+            Ok(value) if value == "full" => true,
+            _ => anyhow::bail!("KIRA_BAM_KREF_VERIFY must be manifest or full"),
+        };
+        self.check_kref_sequences(db, full)?;
+        self.warn_unverified(command);
+        Ok(())
+    }
+
+    // open_subset verifies the metadata and checksum sections. The CRAM adapter
+    // subsequently checks the checksum of each sequence block it actually reads.
+    #[cfg(feature = "kref")]
+    fn check_kref_sequences(&self, db: &kira_reference::ReferenceDb, full: bool) -> Result<()> {
+        let manifest = db.identity()?;
+        let sequences = manifest["sequences"]
+            .as_array()
+            .context("missing KREF sequence identities")?;
+        let mut checksums = BTreeMap::new();
+        for row in sequences {
+            let name = row["name"].as_str().context("missing KREF sequence name")?;
+            let length = db.sequence_len(name)?;
+            ensure!(
+                row["length"].as_u64() == Some(length),
+                "KREF length mismatch for {name}"
+            );
+            let checksum = row["M5"].as_str().context("missing KREF M5")?;
+            ensure!(
+                checksum.len() == 32 && checksum.bytes().all(|c| c.is_ascii_hexdigit()),
+                "malformed KREF M5 for {name}"
+            );
+            ensure!(
+                checksums.insert(name, checksum).is_none(),
+                "duplicate KREF sequence {name}"
+            );
+            if full {
                 let mut digest = ReferenceMd5::new();
-                let mut start = 0;
-                while start < expected.length {
-                    let end = expected.length.min(start + 64 * 1024);
+                let mut bases = Vec::with_capacity(65536);
+                for start in (0..length).step_by(65536) {
                     bases.clear();
-                    db.copy_sequence(text, kira_reference::Interval::new(start, end)?, &mut bases)?;
+                    db.copy_sequence(
+                        name,
+                        kira_reference::Interval::new(
+                            start,
+                            length.min(start.saturating_add(65536)),
+                        )?,
+                        &mut bases,
+                    )?;
                     digest.update(&bases);
-                    start = end;
                 }
-                expected.check_checksum(name.as_bstr(), &digest.finish())?;
+                ensure!(
+                    digest.finish().eq_ignore_ascii_case(checksum),
+                    "KREF sequence differs from manifest for {name}"
+                );
             }
         }
-        self.warn_unverified(command);
+        for entry in db.contigs() {
+            let (name, length) = entry?;
+            ensure!(
+                length.is_none() || checksums.contains_key(name),
+                "missing KREF identity for {name}"
+            );
+        }
+        for (name, expected) in &self.entries {
+            let text = std::str::from_utf8(name)?;
+            expected.check_length(name.as_bstr(), Some(db.sequence_len(text)?))?;
+            expected.check_checksum(
+                name.as_bstr(),
+                checksums.get(text).context("missing KREF identity")?,
+            )?;
+        }
         Ok(())
     }
 
@@ -200,4 +253,43 @@ impl Reference {
 
 pub(crate) fn validate_fasta_path(header: &Header, path: &Path, command: &str) -> Result<()> {
     ReferenceDictionary::from_headers([header])?.validate_fasta_path(path, command)
+}
+
+#[cfg(all(test, feature = "kref"))]
+#[test]
+fn kref_checks_physical_blocks_on_demand_or_in_full() -> Result<()> {
+    use kira_reference::{BuildOptions, Interval, ReferenceBuilder, ReferenceDb, ReferenceScope};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("two-blocks.kref");
+    let mut builder = ReferenceBuilder::new(BuildOptions::default())?;
+    let text = format!(">x\n{}\n", "A".repeat(65538));
+    builder.add_fasta(text.as_bytes())?;
+    builder.finish(&path)?;
+    let good = ReferenceDb::open_subset(&path, 1 << 20, ReferenceScope::Sequence)?;
+    let m5 = good.identity()?["sequences"][0]["M5"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let header: Header = format!("@SQ\tSN:x\tLN:65538\tM5:{m5}\n").parse()?;
+    let dict = ReferenceDictionary::from_headers([&header])?;
+    dict.check_kref_sequences(&good, true)?;
+    drop(good);
+    let mut data = std::fs::read(&path)?;
+    let index = data
+        .windows(65538)
+        .position(|part| part.iter().all(|&c| c == b'A'))
+        .unwrap();
+    data[index + 65537] = b'C';
+    std::fs::write(&path, data)?;
+    let db = ReferenceDb::open_subset(&path, 1 << 20, ReferenceScope::Sequence)?;
+    dict.check_kref_sequences(&db, false)?;
+    let mut bases = Vec::new();
+    db.copy_sequence("x", Interval::new(0, 3)?, &mut bases)?;
+    assert_eq!(bases, b"AAA");
+    assert!(
+        db.copy_sequence("x", Interval::new(65536, 65538)?, &mut bases)
+            .is_err()
+    );
+    assert!(dict.check_kref_sequences(&db, true).is_err());
+    Ok(())
 }

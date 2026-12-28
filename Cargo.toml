@@ -30,7 +30,6 @@ name = "kira-bam"
 path = "src/bin/kira_bam.rs"
 
 [dependencies]
-kira-reference = { version = "0.1.0", path = "../kira-reference", optional = true }
 flate2 = { version = "1.2.0", default-features = false, features = ["zlib-rs"] }
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
@@ -64,7 +63,6 @@ noodles-cram = "0.105.0"
 proptest = "1.12.0"
 
 [features]
-kref = ["dep:kira-reference"]
 default = []
 
 [profile.release]
@@ -75,3 +73,12 @@ strip = "debuginfo"
 [profile.bench]
 lto = "thin"
 codegen-units = 1
+
+# Cargo resolves even disabled path dependencies. Keep unpublished packages
+# outside the standalone dependency graph.
+[package.metadata.kref]
+reference = "=0.1.0"
+rust-version = "1.100.1"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("kref"))'] }

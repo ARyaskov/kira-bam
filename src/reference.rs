@@ -139,7 +139,7 @@ impl ReferenceDictionary {
     #[cfg(feature = "kref")]
     fn check_kref_sequences(&self, db: &kira_reference::ReferenceDb, full: bool) -> Result<()> {
         let mut checksums = BTreeMap::new();
-        for row in db.sequence_identities()? {
+        for row in db.checked_sequence_identities()? {
             let row = row?;
             let name = row.name.as_ref();
             let length = db.sequence_len(name)?;
@@ -173,13 +173,6 @@ impl ReferenceDictionary {
                     "KREF sequence differs from manifest for {name}"
                 );
             }
-        }
-        for entry in db.contigs() {
-            let (name, length) = entry?;
-            ensure!(
-                length.is_none() || checksums.contains_key(name),
-                "missing KREF identity for {name}"
-            );
         }
         for (name, expected) in &self.entries {
             let text = std::str::from_utf8(name)?;

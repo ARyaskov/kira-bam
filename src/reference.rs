@@ -138,25 +138,19 @@ impl ReferenceDictionary {
     // subsequently checks the checksum of each sequence block it actually reads.
     #[cfg(feature = "kref")]
     fn check_kref_sequences(&self, db: &kira_reference::ReferenceDb, full: bool) -> Result<()> {
-        let manifest = db.identity()?;
-        let sequences = manifest["sequences"]
-            .as_array()
-            .context("missing KREF sequence identities")?;
         let mut checksums = BTreeMap::new();
-        for row in sequences {
-            let name = row["name"].as_str().context("missing KREF sequence name")?;
+        for row in db.sequence_identities()? {
+            let row = row?;
+            let name = row.name.as_ref();
             let length = db.sequence_len(name)?;
-            ensure!(
-                row["length"].as_u64() == Some(length),
-                "KREF length mismatch for {name}"
-            );
-            let checksum = row["M5"].as_str().context("missing KREF M5")?;
+            ensure!(row.length == length, "KREF length mismatch for {name}");
+            let checksum = row.m5.as_str();
             ensure!(
                 checksum.len() == 32 && checksum.bytes().all(|c| c.is_ascii_hexdigit()),
                 "malformed KREF M5 for {name}"
             );
             ensure!(
-                checksums.insert(name, checksum).is_none(),
+                checksums.insert(row.name.clone(), row.m5.clone()).is_none(),
                 "duplicate KREF sequence {name}"
             );
             if full {

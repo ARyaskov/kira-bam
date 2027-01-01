@@ -16,6 +16,13 @@ streaming pass.
 
 ## Installation
 
+Download the standalone `kira-bam` executable from the **Assets** section of
+[new GitHub releases](https://github.com/ARyaskov/kira-bam/releases).
+Choose Linux or macOS on x86_64 or ARM64, or Windows on x86_64.
+Verify the downloaded file against `SHA256SUMS` before renaming it.
+On Linux and macOS, rename it to `kira-bam` and run `chmod +x kira-bam`.
+On Windows, use `kira-bam.exe`.
+
 From source (Rust 1.95+):
 
 ```bash

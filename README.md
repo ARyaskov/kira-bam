@@ -1,20 +1,18 @@
 # kira-bam
 
-High-performance BAM/SAM/CRAM toolkit written in Rust 2024. CLI with samtools-compatible workflows — 31 subcommands, from `view`/`sort`/`index`/`merge`/
-`markdup`/`flagstat` through `stats`, `mpileup`, `consensus` and the amplicon
-tools ([full list below](#commands)) — plus a library API for embedding directly
-into aligners and variant callers, designed to fuse the classic
-`bwa | samtools sort | samtools markdup | samtools index` cascade into one
-streaming pass.
-
-## Goals
-
-- 99% byte-compatible outputs against `samtools` on the same inputs.
-- Wall-clock ≤ `samtools` on every command at the same `-@` thread count.
-- Library-first design: `kira-ls-aligner` embeds `kira-bam` for fused
-  align→sort→markdup→index, no intermediate SAM/BAM files.
+`kira-bam` is a CLI and Rust library for processing SAM, BAM and CRAM alignments.
+Sort and index reads, mark duplicates, check alignment quality and generate
+pileups for variant analysis. The [commands](#commands) follow samtools
+conventions.
 
 ## Installation
+
+Install from [crates.io](https://crates.io/crates/kira-bam) with Rust 1.95 or newer.
+
+```sh
+cargo install kira-bam --locked
+kira-bam --help
+```
 
 Download the standalone `kira-bam` executable from the **Assets** section of
 [new GitHub releases](https://github.com/ARyaskov/kira-bam/releases).
@@ -23,13 +21,12 @@ Verify the downloaded file against `SHA256SUMS` before renaming it.
 On Linux and macOS, rename it to `kira-bam` and run `chmod +x kira-bam`.
 On Windows, use `kira-bam.exe`.
 
-From source (Rust 1.95+):
+## Goals
 
-```bash
-cargo install --path .
-```
-
-Binary name: `kira-bam`.
+- 99% byte-compatible outputs against `samtools` on the same inputs.
+- Wall-clock ≤ `samtools` on every command at the same `-@` thread count.
+- Library-first design: `kira-ls-aligner` embeds `kira-bam` for fused
+  align→sort→markdup→index, no intermediate SAM/BAM files.
 
 ## Commands
 
